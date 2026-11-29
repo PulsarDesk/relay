@@ -105,6 +105,7 @@ Pulsar is in **alpha** (0.x).
 |---|---|---|
 | 🖥️ | [**Pulsar Desktop**](https://github.com/PulsarDesk/pulsar-desktop) | Pulsar for Windows, macOS and Linux |
 | 📱 | [**Pulsar Mobile**](https://github.com/PulsarDesk/pulsar-mobile) | Pulsar for Android phones, tablets and TVs |
+| 🎮 | [**Pulsar for PS5**](https://github.com/PulsarDesk/pulsar-embedded) | Pulsar on a jailbroken PS5, as a client and a host (TVs planned) |
 | 🧩 | [**pulsar-core**](https://github.com/PulsarDesk/pulsar-core) | The shared engine behind both apps |
 | 🌐 | [**pulsardesk.com**](https://pulsardesk.com) | The website |
 
