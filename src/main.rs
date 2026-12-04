@@ -71,6 +71,12 @@ struct Args {
 	/// `--auth-totp` alongside it to re-display THAT secret's QR instead of rotating it.
 	#[arg(long)]
 	generate_totp: bool,
+
+	/// Serve server-wide counters (bytes relayed, relaying sessions, uptime) as JSON at
+	/// `GET /stats` on this TCP address, e.g. `0.0.0.0:21117` inside a container. Nothing
+	/// per device or address is exposed, but keep the port on a private network.
+	#[arg(long, env = "PULSAR_RELAY_STATS_BIND")]
+	stats_bind: Option<SocketAddr>,
 }
 
 fn opt_rate(v: &Option<String>, what: &str) -> anyhow::Result<Option<u64>> {
@@ -171,6 +177,14 @@ async fn main() -> anyhow::Result<()> {
 		password = auth_summary.0, totp = auth_summary.1, require_e2e = auth_summary.2,
 		"pulsar-relay listening (UDP)"
 	);
+	if let Some(stats_addr) = args.stats_bind {
+		let stats = relay.stats();
+		tokio::spawn(async move {
+			if let Err(e) = pulsar_relay::serve_stats(stats_addr, stats).await {
+				tracing::error!(%stats_addr, error = %e, "relay stats endpoint failed");
+			}
+		});
+	}
 	relay.run().await?;
 	Ok(())
 }

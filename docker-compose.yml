@@ -5,3 +5,7 @@ services:
     restart: unless-stopped
     ports:
       - "21116:21116/udp"
+    environment:
+      # Internal stats for api.pulsardesk.com/status: reachable only on this app's Docker
+      # network (the API joins it). The port is deliberately not published.
+      PULSAR_RELAY_STATS_BIND: 0.0.0.0:21117

@@ -39,6 +39,16 @@ captured datagram from its own address. It only gets ciphertext, and a member mo
 once per second (`MIN_MOVE_GAP`), so the real member's next datagram after that takes the
 session back.
 
+### Stats endpoint (optional — default off)
+
+`--stats-bind <addr>` / `PULSAR_RELAY_STATS_BIND` serves `GET /stats` (JSON) on a TCP address:
+`version`, `uptime_seconds`, `bytes_in` / `bytes_out` (relayed payload received / datagrams
+forwarded since start) and `relayed_sessions` (sessions that forwarded data in the last 15 s).
+Server-wide totals only — nothing per device, address or session (`src/stats.rs`). It runs on its
+own task, off the UDP event loop. Keep the port private: the official relay binds `0.0.0.0:21117`
+inside its container without publishing it, and the API (`PulsarDesk/api`, pulsardesk.com/status)
+reads it over the relay app's Docker network.
+
 ### Bandwidth limits (operator, optional — default unlimited)
 
 Cap the **relayed** traffic (the `RelayData` the server forwards) by **device**, by

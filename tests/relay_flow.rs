@@ -416,3 +416,54 @@ async fn a_wrong_token_does_not_move_the_session() {
 		"still delivered to the real B"
 	);
 }
+
+/// The stats endpoint reports server-wide totals only: bytes received and forwarded for
+/// relayed sessions, and a 404 for anything but `GET /stats`.
+#[tokio::test]
+async fn stats_endpoint_counts_relayed_bytes() {
+	use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+	let relay = Relay::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+	let addr = relay.local_addr().unwrap();
+	let stats = relay.stats();
+	tokio::spawn(relay.run());
+	let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+	let stats_addr = probe.local_addr().unwrap();
+	drop(probe);
+	tokio::spawn(pulsar_relay::serve_stats(stats_addr, stats.clone()));
+
+	let a = client().await;
+	let b = client().await;
+	let (id_a, token_a) = register(&a, addr, "SA").await;
+	let (id_b, token_b) = register(&b, addr, "SB").await;
+	rendezvous(addr, &a, (id_a, token_a), &b, (id_b, token_b), 0x77).await;
+	send(
+		&a,
+		addr,
+		&ClientMsg::RelayData {
+			id: id_a,
+			token: token_a,
+			session: 0x77,
+			payload: vec![9; 100],
+		},
+	)
+	.await;
+	assert!(matches!(recv(&b).await, RelayMsg::RelayData { .. }));
+	assert_eq!(stats.bytes_in(), 100);
+	assert!(stats.bytes_out() >= 100);
+
+	let get = |path: &'static str| async move {
+		let mut s = tokio::net::TcpStream::connect(stats_addr).await.unwrap();
+		s.write_all(format!("GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").as_bytes())
+			.await
+			.unwrap();
+		let mut out = String::new();
+		s.read_to_string(&mut out).await.unwrap();
+		out
+	};
+	let ok = get("/stats").await;
+	assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+	assert!(ok.contains("\"bytes_in\":100"), "{ok}");
+	assert!(ok.contains("\"relayed_sessions\":"), "{ok}");
+	assert!(get("/other").await.starts_with("HTTP/1.1 404"));
+}

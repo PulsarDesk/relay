@@ -27,6 +27,9 @@ use tokio::time::{Duration, Instant};
 
 mod auth;
 mod limits;
+mod stats;
+
+pub use stats::{serve_stats, RelayStats};
 
 use auth::AuthCheck;
 pub use auth::{
@@ -124,7 +127,13 @@ struct Session {
 	moved_at: Option<Instant>,
 	/// When each member's address last moved: [requester, target] (see `rebind_member`).
 	member_moved: [Option<Instant>; 2],
+	/// When this session last forwarded data through the relay (None = rendezvous only,
+	/// e.g. the peers went direct). Feeds the relayed-session count in [`RelayStats`].
+	relayed_at: Option<Instant>,
 }
+
+/// A session counts as relaying while it forwarded data within this window.
+pub const RELAYED_RECENTLY: Duration = Duration::from_secs(15);
 
 /// A session member's relay address moves at most this often (see [`rebind_member`]).
 const MIN_MOVE_GAP: Duration = Duration::from_secs(1);
@@ -198,6 +207,8 @@ pub struct Relay {
 	/// path doesn't heap-allocate a fresh Vec per forwarded datagram. Only ever touched by
 	/// the single-task event loop, so it needs no locking.
 	scratch: Vec<u8>,
+	/// Server-wide totals (no per-device data), read by the optional stats endpoint.
+	stats: std::sync::Arc<RelayStats>,
 }
 
 impl Relay {
@@ -251,6 +262,7 @@ impl Relay {
 			ip_meters: AHashMap::new(),
 			session_meters: AHashMap::new(),
 			scratch: Vec::new(),
+			stats: std::sync::Arc::new(RelayStats::default()),
 		})
 	}
 
@@ -331,6 +343,11 @@ impl Relay {
 				_ = gc_slow.tick() => self.gc(),
 			}
 		}
+	}
+
+	/// Server-wide counters; pass them to [`serve_stats`] to expose them.
+	pub fn stats(&self) -> std::sync::Arc<RelayStats> {
+		self.stats.clone()
 	}
 
 	/// Number of currently-registered devices (for metrics/tests).
@@ -566,6 +583,7 @@ impl Relay {
 						last_seen: Self::now(),
 						moved_at: None,
 						member_moved: [None, None],
+						relayed_at: None,
 					},
 				);
 				tracing::info!(%target, target_addr = %tdev.addr, "relay: forwarding Incoming to target");
@@ -661,6 +679,7 @@ impl Relay {
 					};
 					let now = Self::now();
 					sess.last_seen = now;
+					sess.relayed_at = Some(now);
 					// The member's address moves with it (Wi-Fi ↔ LTE, a CGNAT port remap, a
 					// rebinding NAT after sleep): the addresses pinned at Connect/Accept used to
 					// stay, so the moved side could still SEND but never received anything and
@@ -691,6 +710,7 @@ impl Relay {
 				if !self.allow(id, from.ip(), session, payload.len()) {
 					return None;
 				}
+				self.stats.add_in(payload.len());
 				// B6: forward the hottest path WITHOUT a fresh per-datagram heap allocation.
 				// `encode()` (used by the rare control replies above) allocates a new Vec on
 				// every call; here we serialize the RelayData frame into the reusable scratch
@@ -704,7 +724,9 @@ impl Relay {
 					&RelayMsg::RelayData { session, payload },
 				)
 				.expect("protocol messages are always serializable");
-				let _ = self.sock.try_send_to(&self.scratch, dest);
+				if let Ok(n) = self.sock.try_send_to(&self.scratch, dest) {
+					self.stats.add_out(n);
+				}
 				None
 			}
 
@@ -952,6 +974,15 @@ impl Relay {
 			.retain(|_, d| now.duration_since(d.last_seen) < DEVICE_TTL);
 		self.sessions
 			.retain(|_, s| now.duration_since(s.last_seen) < SESSION_TTL);
+		let relaying = self
+			.sessions
+			.values()
+			.filter(|s| {
+				s.relayed_at
+					.is_some_and(|t| now.saturating_duration_since(t) < RELAYED_RECENTLY)
+			})
+			.count();
+		self.stats.set_relayed_sessions(relaying);
 	}
 
 	/// [`Self::gc`] against an explicit `now`, so tests can drive long horizons. Performs the
@@ -1026,6 +1057,7 @@ mod tests {
 			last_seen: t0,
 			moved_at: None,
 			member_moved: [None, None],
+			relayed_at: None,
 		};
 		// Not a member / the same address: nothing moves.
 		assert_eq!(
