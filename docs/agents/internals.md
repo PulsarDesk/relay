@@ -27,6 +27,13 @@ Also in the code (beyond the three roles above):
   if another ONLINE device holds it (a hash collision, ~n²/1.8e9 pairs) the next free
   candidate is used and kept while that device stays online (`assign_id`, up to
   `ID_CANDIDATES` = 8, then random).
+- **Proof of possession** (`auth::pop_verify`): a client that appends a `RegisterExt`
+  (pulsar-proto `encode_register`) gets a `PopChallenge{nonce, relay_pk}` — the nonce is the
+  stateless per-IP auth nonce, `relay_pk` a one-off key derived from `server_secret` +
+  nonce — and must answer `pop_proof(X25519(sk, relay_pk), …)`. Proven devices carry
+  `Device.proven`; an unproven Register for a pubkey that is online and proven is refused,
+  and `--require-pop` refuses every unproven Register. `devices_proven` in the stats tells
+  when enforcing is safe.
 - **Hardening**: protocol-version gate on `Register` (wire-compat `ErrCode::Protocol`
   reply), per-IP Register throttle, anti-reflection caps (`MAX_RELAY_PAYLOAD` 64 KB,
   `MAX_HELLO_LEN` on both `hello` and `answer`, `MAX_NAME_LEN`), session-ownership

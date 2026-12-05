@@ -19,8 +19,8 @@ use std::net::{IpAddr, SocketAddr};
 use ahash::AHashMap;
 
 use pulsar_proto::{
-	decode, encode, ClientMsg, DeviceId, ErrCode, PublicKey, RelayMsg, SessionId, Token,
-	MAX_DATAGRAM, PROTOCOL_VERSION,
+	decode_client, encode, ClientMsg, DeviceId, ErrCode, PublicKey, RegisterExt, RelayMsg,
+	SessionId, Token, MAX_DATAGRAM, PROTOCOL_VERSION,
 };
 use tokio::net::UdpSocket;
 use tokio::time::{Duration, Instant};
@@ -112,6 +112,9 @@ struct Device {
 	#[allow(dead_code)]
 	name: Option<String>,
 	last_seen: Instant,
+	/// Registered with a valid proof of possession of `pubkey`. A proven device can't be
+	/// displaced by a registration that carries no proof.
+	proven: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -181,6 +184,8 @@ pub struct Relay {
 	/// public key (stable IDs, but anyone can compute them); a public relay sets its own
 	/// secret with [`Self::with_id_secret`] so an ID can't be targeted by grinding keypairs.
 	id_key: [u8; 32],
+	/// Refuse registrations without a proof of key possession (`--require-pop`).
+	require_pop: bool,
 	/// Operator bandwidth limits (default: unlimited — see [`Limits`]).
 	limits: Limits,
 	/// Operator authentication policy (default: open — no password/TOTP, E2E not forced).
@@ -247,6 +252,7 @@ impl Relay {
 			devices: AHashMap::new(),
 			sessions: AHashMap::new(),
 			id_key: DEFAULT_ID_KEY,
+			require_pop: false,
 			limits: Limits::default(),
 			auth: RelayAuth::default(),
 			server_secret,
@@ -275,6 +281,14 @@ impl Relay {
 		h.update(b"pulsar-relay-id-secret-v1");
 		h.update(secret);
 		self.id_key = h.finalize().into();
+		self
+	}
+
+	/// Refuse every registration that doesn't prove possession of its key (builder; default
+	/// off). Turn it on once clients that send the proof are the norm: older clients then
+	/// get an "update required" error.
+	pub fn with_require_pop(mut self, on: bool) -> Self {
+		self.require_pop = on;
 		self
 	}
 
@@ -366,7 +380,7 @@ impl Relay {
 	/// Handle one datagram, returning an optional `(reply_bytes, dest)` to send.
 	/// (Single reply keeps the hot path simple; multi-send cases send inline.)
 	fn handle(&mut self, datagram: &[u8], from: SocketAddr) -> Option<(Vec<u8>, SocketAddr)> {
-		let msg: ClientMsg = match decode(datagram) {
+		let (msg, ext) = match decode_client(datagram) {
 			Ok(m) => m,
 			Err(_) => return None,
 		};
@@ -424,6 +438,60 @@ impl Relay {
 					tracing::debug!(%from, "register rate-limited (DoS throttle)");
 					return None;
 				}
+				// Proof of possession. Registration is otherwise unauthenticated and a device's
+				// public key is no secret (it rides in every handshake and LAN beacon), so
+				// without this anyone could register as any device and take its ID. A client
+				// that sent a RegisterExt is challenged until it proves it holds the private
+				// key; one that didn't (an older build) is let in unless the relay requires
+				// the proof, but never over a device that proved it.
+				let proven = match ext {
+					Some(RegisterExt { pop: Some(p) })
+						if auth::nonce_is_fresh(
+							&self.server_secret,
+							from.ip(),
+							Self::unix_now(),
+							&p.nonce,
+						) =>
+					{
+						if !auth::pop_verify(&self.server_secret, &p.nonce, &pubkey, &p.mac) {
+							tracing::warn!(%from, "register: proof of possession failed");
+							return Some((
+								Self::err(ErrCode::BadProof, "proof of key possession failed"),
+								from,
+							));
+						}
+						true
+					}
+					Some(_) => {
+						let nonce =
+							auth::challenge_nonce(&self.server_secret, from.ip(), Self::unix_now());
+						let relay_pk = auth::pop_relay_pk(&self.server_secret, &nonce);
+						return Some((encode(&RelayMsg::PopChallenge { nonce, relay_pk }), from));
+					}
+					None => false,
+				};
+				if !proven {
+					if self.require_pop {
+						return Some((
+							Self::err(
+								ErrCode::Protocol,
+								"this relay requires an updated Pulsar (proof of key possession)",
+							),
+							from,
+						));
+					}
+					if self
+						.live_id(&pubkey)
+						.and_then(|id| self.devices.get(&id))
+						.is_some_and(|d| d.proven)
+					{
+						tracing::warn!(%from, "register: unproven registration for a proven online device refused");
+						return Some((
+							Self::err(ErrCode::Protocol, "device already registered"),
+							from,
+						));
+					}
+				}
 				// v4 auth policy. An open relay (no password/TOTP) short-circuits to Ok and
 				// behaves exactly as before. Otherwise the client must answer a challenge:
 				// a missing/stale credential gets a fresh nonce (AuthRequired), a wrong one
@@ -464,7 +532,7 @@ impl Relay {
 						));
 					}
 				}
-				let (id, token) = self.register(from, pubkey, name);
+				let (id, token) = self.register_with(from, pubkey, name, proven);
 				tracing::info!(%id, %from, "device registered");
 				Some((
 					encode(&RelayMsg::Registered {
@@ -744,11 +812,22 @@ impl Relay {
 		}
 	}
 
+	#[cfg(test)]
 	fn register(
 		&mut self,
 		addr: SocketAddr,
 		pubkey: PublicKey,
 		name: Option<String>,
+	) -> (DeviceId, Token) {
+		self.register_with(addr, pubkey, name, false)
+	}
+
+	fn register_with(
+		&mut self,
+		addr: SocketAddr,
+		pubkey: PublicKey,
+		name: Option<String>,
+		proven: bool,
 	) -> (DeviceId, Token) {
 		// Registration is unauthenticated, so a flood of distinct pubkeys must stay cheap:
 		// the ID is derived (a few HMACs, no table to grow), and the attacker-controlled
@@ -777,6 +856,7 @@ impl Relay {
 				pubkey,
 				name,
 				last_seen: Self::now(),
+				proven,
 			},
 		);
 		(id, token)
@@ -1007,6 +1087,8 @@ impl Relay {
 			.count();
 		self.stats.set_relayed_sessions(relaying);
 		self.stats.set_devices_online(self.devices.len());
+		self.stats
+			.set_devices_proven(self.devices.values().filter(|d| d.proven).count());
 	}
 
 	/// [`Self::gc`] against an explicit `now`, so tests can drive long horizons. Performs the
@@ -1026,6 +1108,7 @@ impl Relay {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use pulsar_proto::decode;
 
 	/// A member's address follows it, but at most once per `MIN_MOVE_GAP`: a replayed
 	/// datagram cannot keep a session pinned to an on-path observer.
@@ -1139,6 +1222,7 @@ mod tests {
 				pubkey: squatter,
 				name: None,
 				last_seen: Instant::now(),
+				proven: false,
 			},
 		);
 		let (fallback, _) = relay.register(addr, victim, None);
@@ -1443,5 +1527,132 @@ mod tests {
 			"first fresh-pubkey Register must succeed under user-only rate limit"
 		);
 		assert!(r2.is_some(), "second fresh-pubkey Register from different IP must also succeed (sentinel must not share user bucket)");
+	}
+
+	// ---- proof of possession ----
+
+	fn reg_bytes(pk: PublicKey, ext: Option<RegisterExt>) -> Vec<u8> {
+		let msg = ClientMsg::Register {
+			version: PROTOCOL_VERSION,
+			pubkey: pk,
+			name: None,
+			auth: None,
+		};
+		match ext {
+			Some(e) => pulsar_proto::encode_register(&msg, &e),
+			None => encode(&msg),
+		}
+	}
+
+	/// What a client does with a PopChallenge: DH with its own secret, MAC the result.
+	fn answer(sk: &x25519_dalek::StaticSecret, nonce: [u8; 16], relay_pk: [u8; 32]) -> RegisterExt {
+		let pk = x25519_dalek::PublicKey::from(sk).to_bytes();
+		let shared = sk.diffie_hellman(&x25519_dalek::PublicKey::from(relay_pk));
+		RegisterExt {
+			pop: Some(pulsar_proto::PopProof {
+				nonce,
+				mac: pulsar_proto::pop_proof(shared.as_bytes(), &nonce, &pk, &relay_pk),
+			}),
+		}
+	}
+
+	fn challenge(relay: &mut Relay, pk: PublicKey, from: SocketAddr) -> ([u8; 16], [u8; 32]) {
+		let (reply, _) = relay
+			.handle(&reg_bytes(pk, Some(RegisterExt::default())), from)
+			.expect("a capable client is challenged");
+		match decode(&reply).unwrap() {
+			RelayMsg::PopChallenge { nonce, relay_pk } => (nonce, relay_pk),
+			other => panic!("expected PopChallenge, got {other:?}"),
+		}
+	}
+
+	#[tokio::test]
+	async fn pop_challenge_then_proof_registers_a_proven_device() {
+		let mut relay = Relay::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+		let from: SocketAddr = "203.0.113.5:4000".parse().unwrap();
+		let sk = x25519_dalek::StaticSecret::from([5u8; 32]);
+		let pk = x25519_dalek::PublicKey::from(&sk).to_bytes();
+		let (nonce, relay_pk) = challenge(&mut relay, pk, from);
+		let (reply, _) = relay
+			.handle(&reg_bytes(pk, Some(answer(&sk, nonce, relay_pk))), from)
+			.unwrap();
+		let RelayMsg::Registered { id, .. } = decode(&reply).unwrap() else {
+			panic!("proof must register");
+		};
+		assert!(relay.devices[&id].proven);
+	}
+
+	#[tokio::test]
+	async fn pop_with_the_wrong_key_is_refused() {
+		let mut relay = Relay::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+		let from: SocketAddr = "203.0.113.5:4000".parse().unwrap();
+		let victim =
+			x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from([5u8; 32])).to_bytes();
+		let attacker = x25519_dalek::StaticSecret::from([6u8; 32]);
+		let (nonce, relay_pk) = challenge(&mut relay, victim, from);
+		let (reply, _) = relay
+			.handle(
+				&reg_bytes(victim, Some(answer(&attacker, nonce, relay_pk))),
+				from,
+			)
+			.unwrap();
+		assert!(matches!(
+			decode(&reply).unwrap(),
+			RelayMsg::Error {
+				code: ErrCode::BadProof,
+				..
+			}
+		));
+		assert_eq!(relay.device_count(), 0);
+	}
+
+	// An unproven (old-style) Register can't take over a device that proved its key, and a
+	// relay that requires the proof refuses unproven registrations outright.
+	#[tokio::test]
+	async fn unproven_register_cannot_displace_a_proven_device() {
+		let mut relay = Relay::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+		let from: SocketAddr = "203.0.113.5:4000".parse().unwrap();
+		let sk = x25519_dalek::StaticSecret::from([5u8; 32]);
+		let pk = x25519_dalek::PublicKey::from(&sk).to_bytes();
+		let (nonce, relay_pk) = challenge(&mut relay, pk, from);
+		relay
+			.handle(&reg_bytes(pk, Some(answer(&sk, nonce, relay_pk))), from)
+			.unwrap();
+		let id = relay.live_id(&pk).unwrap();
+		let token = relay.devices[&id].token;
+		let attacker: SocketAddr = "198.51.100.7:5000".parse().unwrap();
+		let (reply, _) = relay.handle(&reg_bytes(pk, None), attacker).unwrap();
+		assert!(matches!(
+			decode(&reply).unwrap(),
+			RelayMsg::Error {
+				code: ErrCode::Protocol,
+				..
+			}
+		));
+		assert_eq!(relay.devices[&id].addr, from, "address unchanged");
+		assert!(relay.devices[&id].token.ct_eq(&token), "token unchanged");
+		// An old client for a device nobody proved still registers.
+		let (reply, _) = relay
+			.handle(&reg_bytes([42u8; 32], None), attacker)
+			.unwrap();
+		assert!(matches!(
+			decode(&reply).unwrap(),
+			RelayMsg::Registered { .. }
+		));
+
+		let mut strict = Relay::bind("127.0.0.1:0".parse().unwrap())
+			.await
+			.unwrap()
+			.with_require_pop(true);
+		let (reply, _) = strict
+			.handle(&reg_bytes([42u8; 32], None), attacker)
+			.unwrap();
+		assert!(matches!(
+			decode(&reply).unwrap(),
+			RelayMsg::Error {
+				code: ErrCode::Protocol,
+				..
+			}
+		));
 	}
 }

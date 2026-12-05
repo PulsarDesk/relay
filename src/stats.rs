@@ -28,6 +28,7 @@ pub struct RelayStats {
 	bytes_out: AtomicU64,
 	relayed_sessions: AtomicU64,
 	devices_online: AtomicU64,
+	devices_proven: AtomicU64,
 	connections: AtomicU64,
 	session_cap_kbps: AtomicU64,
 	session_cap_bytes: AtomicU64,
@@ -44,6 +45,7 @@ impl Default for RelayStats {
 			bytes_out: AtomicU64::new(0),
 			relayed_sessions: AtomicU64::new(0),
 			devices_online: AtomicU64::new(0),
+			devices_proven: AtomicU64::new(0),
 			connections: AtomicU64::new(0),
 			session_cap_kbps: AtomicU64::new(0),
 			session_cap_bytes: AtomicU64::new(0),
@@ -76,6 +78,11 @@ impl RelayStats {
 
 	pub(crate) fn set_devices_online(&self, n: usize) {
 		self.devices_online.store(n as u64, Ordering::Relaxed);
+	}
+
+	/// Online devices that proved possession of their key (how close `--require-pop` is).
+	pub(crate) fn set_devices_proven(&self, n: usize) {
+		self.devices_proven.store(n as u64, Ordering::Relaxed);
 	}
 
 	/// A new rendezvous (a Connect that created a session).
@@ -160,13 +167,14 @@ impl RelayStats {
 	/// The counters as a JSON object.
 	pub fn to_json(&self) -> String {
 		format!(
-			"{{\"version\":\"{}\",\"uptime_seconds\":{},\"bytes_in\":{},\"bytes_out\":{},\"relayed_sessions\":{},\"devices_online\":{},\"connections\":{},\"session_cap_kbps\":{},\"session_cap_bytes\":{},\"unique_day\":{},\"unique_today\":{},\"unique_hll\":\"{}\"}}",
+			"{{\"version\":\"{}\",\"uptime_seconds\":{},\"bytes_in\":{},\"bytes_out\":{},\"relayed_sessions\":{},\"devices_online\":{},\"devices_proven\":{},\"connections\":{},\"session_cap_kbps\":{},\"session_cap_bytes\":{},\"unique_day\":{},\"unique_today\":{},\"unique_hll\":\"{}\"}}",
 			env!("CARGO_PKG_VERSION"),
 			self.started.elapsed().as_secs(),
 			self.bytes_in(),
 			self.bytes_out(),
 			self.relayed_sessions(),
 			self.devices_online.load(Ordering::Relaxed),
+			self.devices_proven.load(Ordering::Relaxed),
 			self.connections.load(Ordering::Relaxed),
 			self.session_cap_kbps.load(Ordering::Relaxed),
 			self.session_cap_bytes.load(Ordering::Relaxed),

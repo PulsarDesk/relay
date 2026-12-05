@@ -84,6 +84,12 @@ struct Args {
 	/// still stable, but anyone can compute them. Changing it renumbers every device once.
 	#[arg(long, env = "PULSAR_RELAY_ID_SECRET", hide_env_values = true)]
 	id_secret: Option<String>,
+
+	/// Refuse devices that don't prove possession of their key at registration (clients
+	/// from before the proof get an "update required" error). Default: off — they are let
+	/// in, but can never displace a device that proved it.
+	#[arg(long, env = "PULSAR_RELAY_REQUIRE_POP")]
+	require_pop: bool,
 }
 
 fn opt_rate(v: &Option<String>, what: &str) -> anyhow::Result<Option<u64>> {
@@ -178,7 +184,11 @@ async fn main() -> anyhow::Result<()> {
 		auth.require_e2e,
 	);
 
-	let mut relay = Relay::bind(addr).await?.with_limits(limits).with_auth(auth);
+	let mut relay = Relay::bind(addr)
+		.await?
+		.with_limits(limits)
+		.with_auth(auth)
+		.with_require_pop(args.require_pop);
 	match args.id_secret.as_deref().filter(|s| !s.is_empty()) {
 		Some(secret) => relay = relay.with_id_secret(secret.as_bytes()),
 		None => tracing::warn!(

@@ -46,6 +46,14 @@ upgrades with nothing stored. On a public relay set `--id-secret` / `PULSAR_RELA
 to a long random string and keep it: without it anyone can compute a pubkey's ID offline and
 grind keypairs for a chosen one. Changing the secret renumbers every device once.
 
+### Proof of key possession (`--require-pop`)
+
+Current clients prove at registration that they hold the private key of the public key they
+register (see internals); a device that did can't be displaced by a registration without the
+proof. Older clients are still let in by default. `--require-pop` /
+`PULSAR_RELAY_REQUIRE_POP=true` refuses them with an "update required" error — turn it on once
+`devices_proven` in the stats is close to `devices_online`.
+
 ### Stats endpoint (optional — default off)
 
 `--stats-bind <addr>` / `PULSAR_RELAY_STATS_BIND` serves `GET /stats` (JSON) on a TCP address:

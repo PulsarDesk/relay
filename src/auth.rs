@@ -91,7 +91,7 @@ fn nonce_for_window(server_secret: &[u8; 32], ip: std::net::IpAddr, window: u64)
 
 /// Is `nonce` one this relay issued to `ip` within the accepted window (current or
 /// previous)? Constant-time compared so timing can't reveal how close a forged nonce was.
-fn nonce_is_fresh(
+pub(crate) fn nonce_is_fresh(
 	server_secret: &[u8; 32],
 	ip: std::net::IpAddr,
 	unix_time: u64,
@@ -107,6 +107,41 @@ fn nonce_is_fresh(
 		cur
 	};
 	ct_eq(nonce, &cur) || ct_eq(nonce, &prev)
+}
+
+/// The one-off relay X25519 secret for a proof-of-possession challenge `nonce`. Derived
+/// from the per-process secret, so a challenge needs no per-client state.
+fn pop_secret(server_secret: &[u8; 32], nonce: &[u8; 16]) -> x25519_dalek::StaticSecret {
+	let mut h = Sha256::new();
+	h.update(b"pulsar-relay-pop-key-v1");
+	h.update(server_secret);
+	h.update(nonce);
+	let k: [u8; 32] = h.finalize().into();
+	x25519_dalek::StaticSecret::from(k)
+}
+
+/// The relay public key sent in a [`pulsar_proto::RelayMsg::PopChallenge`] for `nonce`.
+pub(crate) fn pop_relay_pk(server_secret: &[u8; 32], nonce: &[u8; 16]) -> [u8; 32] {
+	x25519_dalek::PublicKey::from(&pop_secret(server_secret, nonce)).to_bytes()
+}
+
+/// Does `mac` prove that the sender holds the private key of `client_pk`? The caller checks
+/// the nonce is fresh. A low-order `client_pk` (all-zero shared secret, which anyone could
+/// "prove") is refused.
+pub(crate) fn pop_verify(
+	server_secret: &[u8; 32],
+	nonce: &[u8; 16],
+	client_pk: &pulsar_proto::PublicKey,
+	mac: &[u8; 32],
+) -> bool {
+	let sk = pop_secret(server_secret, nonce);
+	let relay_pk = x25519_dalek::PublicKey::from(&sk).to_bytes();
+	let shared = sk.diffie_hellman(&x25519_dalek::PublicKey::from(*client_pk));
+	if !shared.was_contributory() {
+		return false;
+	}
+	let want = pulsar_proto::pop_proof(shared.as_bytes(), nonce, client_pk, &relay_pk);
+	ct_eq_bytes(&want, mac)
 }
 
 /// Check a registration's `auth` proof against the policy.

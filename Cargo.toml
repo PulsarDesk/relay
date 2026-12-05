@@ -30,6 +30,8 @@ sha1 = "0.11"
 # TOTP enrollment: render the otpauth:// URI as a scannable QR (SVG for app UIs, unicode
 # blocks for the terminal). `image` is left off — we never rasterise.
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+# Register proof of possession: X25519 with a one-off relay key per challenge.
+x25519-dalek = { version = "3", features = ["static_secrets"] }
 
 [package]
 name = "pulsar-relay"
@@ -68,3 +70,4 @@ sha2.workspace = true
 hmac.workspace = true
 sha1.workspace = true
 qrcode.workspace = true
+x25519-dalek.workspace = true
