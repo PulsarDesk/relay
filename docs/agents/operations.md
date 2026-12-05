@@ -39,12 +39,24 @@ captured datagram from its own address. It only gets ciphertext, and a member mo
 once per second (`MIN_MOVE_GAP`), so the real member's next datagram after that takes the
 session back.
 
+### Device IDs (`--id-secret`)
+
+IDs are derived from each device's public key (see internals), so they survive restarts and
+upgrades with nothing stored. On a public relay set `--id-secret` / `PULSAR_RELAY_ID_SECRET`
+to a long random string and keep it: without it anyone can compute a pubkey's ID offline and
+grind keypairs for a chosen one. Changing the secret renumbers every device once.
+
 ### Stats endpoint (optional — default off)
 
 `--stats-bind <addr>` / `PULSAR_RELAY_STATS_BIND` serves `GET /stats` (JSON) on a TCP address:
 `version`, `uptime_seconds`, `bytes_in` / `bytes_out` (relayed payload received / datagrams
-forwarded since start) and `relayed_sessions` (sessions that forwarded data in the last 15 s).
-Server-wide totals only — nothing per device, address or session (`src/stats.rs`). It runs on its
+forwarded since start), `relayed_sessions` (sessions that forwarded data in the last 15 s),
+`devices_online`, `connections` (rendezvous set up since start), `session_cap_kbps` /
+`session_cap_bytes` (the per-session limits, 0 = none) and today's distinct-device estimate:
+`unique_day` (UTC days since the epoch), `unique_today` and `unique_hll` (the HyperLogLog
+sketch, 4096 one-byte registers as hex, so the API can merge days into a month).
+Server-wide totals only — nothing per device, address or session (`src/stats.rs`); the
+sketch keeps only leading-zero runs of a keyed hash, so no device can be read back. It runs on its
 own task, off the UDP event loop. Keep the port private: the official relay binds `0.0.0.0:21117`
 inside its container without publishing it, and the API (`PulsarDesk/api`, pulsardesk.com/status)
 reads it over the relay app's Docker network.

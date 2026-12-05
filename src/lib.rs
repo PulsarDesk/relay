@@ -12,11 +12,11 @@
 
 use std::net::{IpAddr, SocketAddr};
 
-// B12: ahash for the hot registry/meter maps. AHashMap/AHashSet are randomly seeded
+// B12: ahash for the hot registry/meter maps. AHashMap is randomly seeded
 // per process, so they stay DoS-resistant against an attacker who picks colliding
 // SessionIds (the reason we do NOT use a deterministic FxHash here) while being
 // faster than the std SipHash default on this single-task hot path.
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashMap;
 
 use pulsar_proto::{
 	decode, encode, ClientMsg, DeviceId, ErrCode, PublicKey, RelayMsg, SessionId, Token,
@@ -43,21 +43,15 @@ use limits::{Meter, METER_TTL};
 pub const DEVICE_TTL: Duration = Duration::from_secs(30);
 /// How long a rendezvous session lingers without traffic.
 pub const SESSION_TTL: Duration = Duration::from_secs(120);
-/// How long an OFFLINE device keeps its pubkey→id mapping. Long enough that any
-/// realistic reconnect gap preserves the user's 9-digit ID, but bounds the map on
-/// a long-running public relay with device churn (it would otherwise grow forever).
-pub const PUBKEY_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// How many derived candidates [`Relay::register`] checks for a device's own live entry
+/// before it settles on the first free one (see [`Relay::derive_id`]). Collisions between
+/// two ONLINE devices are rare (~n²/1.8e9 pairs), so the first candidate is almost always it.
+const ID_CANDIDATES: u32 = 8;
 /// Hard cap on a stored device name (the attacker-controlled `ClientMsg::Register.name`).
 /// Registration is unauthenticated, so without a cap a flood of huge names multiplies the
-/// per-entry memory of `devices` / `by_pubkey`. Names are only ever a short human label,
+/// per-entry memory of `devices`. Names are only ever a short human label,
 /// so anything longer is truncated (on a char boundary) before it's stored.
 pub const MAX_NAME_LEN: usize = 64;
-/// Upper bound on the number of stable pubkey→id mappings the relay retains. PUBKEY_TTL is
-/// 30 days, so without a size cap an unauthenticated Register flood (fresh pubkey each time)
-/// could pin the map's memory for a month. Far above any realistic fleet, so it only trips
-/// under abuse; when full, the OLDEST mapping whose device is currently OFFLINE is evicted
-/// (online devices keep their IDs). A new pubkey is dropped only if every mapping is online.
-pub const MAX_PUBKEY_MAPPINGS: usize = 100_000;
 /// Hard upper bound on a single `RelayData` payload the relay will forward,
 /// enforced UNCONDITIONALLY — independent of the (default-off) operator bandwidth
 /// limiter. Without this the relay is a full-rate UDP reflector: any session member
@@ -101,6 +95,10 @@ fn effective_buf(reported: usize) -> usize {
 		reported
 	}
 }
+
+/// HMAC key used when the operator sets no ID secret: IDs stay stable across restarts, but
+/// are computable by anyone (fine for a LAN / embedded relay).
+const DEFAULT_ID_KEY: [u8; 32] = *b"pulsar-relay-default-id-key-v1!!";
 
 /// Don't log the same session's address moves more often than this.
 const MOVE_LOG_EVERY: Duration = Duration::from_secs(10);
@@ -173,21 +171,16 @@ fn rebind_member(
 /// The relay server. Build with [`Relay::bind`], then drive with [`Relay::run`].
 pub struct Relay {
 	sock: UdpSocket,
-	// B12: ahash-backed maps below (AHashMap/AHashSet) — randomly seeded so an attacker
+	// B12: ahash-backed maps below (AHashMap) — randomly seeded so an attacker
 	// can't grief us with colliding keys, but faster than std SipHash on the hot path.
 	devices: AHashMap<DeviceId, Device>,
 	sessions: AHashMap<SessionId, Session>,
-	/// Stable mapping pubkey → (id, last-used) so a returning device keeps the SAME
-	/// 9-digit ID across reconnects/restarts (the client persists its identity).
-	/// Survives the device's TTL eviction; gc() refreshes entries of registered
-	/// devices and reaps mappings offline past [`PUBKEY_TTL`].
-	by_pubkey: AHashMap<PublicKey, (DeviceId, Instant)>,
-	/// Reverse index of every id currently held in [`Self::by_pubkey`], kept exactly in
-	/// sync with its value set. Lets id minting test a candidate for collision in O(1)
-	/// instead of an O(n) scan of `by_pubkey` — without it a Register flood makes each new
-	/// registration cost more CPU as the map grows (a super-linear feedback loop that, on a
-	/// single-task event loop, stalls all clients).
-	assigned_ids: AHashSet<DeviceId>,
+	/// HMAC key that derives a device's 9-digit ID from its public key (see
+	/// [`Self::derive_id`]). Stateless: the same key gives every device the same ID after a
+	/// restart or an upgrade, with no pubkey→id table to keep or persist. Default: a fixed
+	/// public key (stable IDs, but anyone can compute them); a public relay sets its own
+	/// secret with [`Self::with_id_secret`] so an ID can't be targeted by grinding keypairs.
+	id_key: [u8; 32],
 	/// Operator bandwidth limits (default: unlimited — see [`Limits`]).
 	limits: Limits,
 	/// Operator authentication policy (default: open — no password/TOTP, E2E not forced).
@@ -253,8 +246,7 @@ impl Relay {
 			sock,
 			devices: AHashMap::new(),
 			sessions: AHashMap::new(),
-			by_pubkey: AHashMap::new(),
-			assigned_ids: AHashSet::new(),
+			id_key: DEFAULT_ID_KEY,
 			limits: Limits::default(),
 			auth: RelayAuth::default(),
 			server_secret,
@@ -270,6 +262,19 @@ impl Relay {
 	/// standalone `pulsar-relay` binary and the desktop app's `--relay` mode.
 	pub fn with_limits(mut self, limits: Limits) -> Self {
 		self.limits = limits;
+		self.stats
+			.set_session_caps(self.session_cap_kbps(), self.limits.per_session_total);
+		self
+	}
+
+	/// Key device-ID derivation with an operator secret (builder). Any length; it is hashed
+	/// to the HMAC key. Keep it stable: changing it gives every device a new ID once.
+	pub fn with_id_secret(mut self, secret: &[u8]) -> Self {
+		use sha2::Digest;
+		let mut h = sha2::Sha256::new();
+		h.update(b"pulsar-relay-id-secret-v1");
+		h.update(secret);
+		self.id_key = h.finalize().into();
 		self
 	}
 
@@ -299,8 +304,7 @@ impl Relay {
 	pub async fn run(mut self) -> std::io::Result<()> {
 		let mut buf = vec![0u8; 65_536];
 		// A20: split the GC into two cadences. Devices/sessions expire on a tight 10s tick
-		// (keeps the TTLs honest), but the O(by_pubkey) stable-ID scan + map-cap eviction +
-		// meter reaping — which walk potentially-large maps — run on a slower 60s tick so that
+		// (keeps the TTLs honest), but meter reaping — which walks potentially-large maps — runs on a slower 60s tick so that
 		// O(n) sweep can't stall datagram forwarding on this single-task event loop.
 		let mut gc_fast = tokio::time::interval(Duration::from_secs(10));
 		let mut gc_slow = tokio::time::interval(Duration::from_secs(60));
@@ -406,8 +410,8 @@ impl Relay {
 				// device's addr/token and cause ID-takeover / heartbeat-flap DoS.
 				// We use allow_signal (rate-only, no permanent volume lockout) so a legitimate
 				// device that restarts and re-registers from a new IP is only throttled, not
-				// permanently blocked. For a known pubkey the real DeviceId is looked up so the
-				// per-user meter applies. For a brand-new (unknown) pubkey we use the
+				// permanently blocked. For a pubkey that is online the real DeviceId is used so the
+				// per-user meter applies. For any other pubkey we use the
 				// out-of-range sentinel DeviceId(0); allow_inner skips the per-user bucket for
 				// sentinel values (0 < DeviceId::MIN), so only the per-IP axis is charged — the
 				// meaningful bound for DoS. Without this guard every first-time registration
@@ -415,11 +419,7 @@ impl Relay {
 				// relay-wide when --user-rate is set without --ip-rate.
 				// TODO: full proof-of-possession challenge/response is the complete fix — this
 				// rate-limit only raises the cost of the attack, it does not prevent it.
-				let provisional_id = self
-					.by_pubkey
-					.get(&pubkey)
-					.map(|e| e.0)
-					.unwrap_or(DeviceId(0));
+				let provisional_id = self.live_id(&pubkey).unwrap_or(DeviceId(0));
 				if !self.allow_signal(provisional_id, from.ip(), datagram.len().max(MAX_DATAGRAM)) {
 					tracing::debug!(%from, "register rate-limited (DoS throttle)");
 					return None;
@@ -572,6 +572,9 @@ impl Relay {
 				// inserted, so there is nothing to clean up on the early return).
 				if !self.allow_signal(id, from.ip(), hello.len()) {
 					return None;
+				}
+				if !self.sessions.contains_key(&session) {
+					self.stats.add_connection();
 				}
 				self.sessions.insert(
 					session,
@@ -747,17 +750,11 @@ impl Relay {
 		pubkey: PublicKey,
 		name: Option<String>,
 	) -> (DeviceId, Token) {
-		// Registration is unauthenticated, so a flood of distinct pubkeys would otherwise
-		// inflate `devices` / `by_pubkey`. Three bounds keep that flood cheap and capped:
-		// (1) id minting checks `assigned_ids` in O(1) instead of an O(n) scan of `by_pubkey`
-		//     (the scan made each registration cost more as the map grew — a super-linear
-		//     feedback loop that stalls the single-task event loop under churn);
-		// (2) the attacker-controlled `name` is truncated to MAX_NAME_LEN before storage so a
-		//     single entry can't pin unbounded memory;
-		// (3) `by_pubkey` is capped at MAX_PUBKEY_MAPPINGS: gc() amortises offline eviction
-		//     over its 10-second period (already O(n)) instead of stalling the hot path.
+		// Registration is unauthenticated, so a flood of distinct pubkeys must stay cheap:
+		// the ID is derived (a few HMACs, no table to grow), and the attacker-controlled
+		// `name` is truncated to MAX_NAME_LEN before storage so a single entry can't pin
+		// unbounded memory. `devices` itself is bounded by DEVICE_TTL.
 		let mut rng = rand::rng();
-		let now = Self::now();
 		let name = name.map(|mut n| {
 			if n.len() > MAX_NAME_LEN {
 				// Truncate on a char boundary so multi-byte UTF-8 names don't panic.
@@ -769,31 +766,8 @@ impl Relay {
 			}
 			n
 		});
-		// A device that registered before (same persisted identity) keeps its id, so
-		// the user's 9-digit ID is stable across restarts. Only mint a new id for a
-		// pubkey we've never seen (or one reaped after PUBKEY_TTL offline).
-		let id = match self.by_pubkey.get_mut(&pubkey) {
-			Some(entry) => {
-				entry.1 = now;
-				entry.0
-			}
-			None => {
-				// Bound the map: gc() proactively evicts offline mappings when the map is
-				// at or above MAX_PUBKEY_MAPPINGS (amortised O(n) every 10 s, not per-packet).
-				// Between gc cycles the map may briefly exceed the cap under a flood; that is
-				// acceptable — memory is the concern, not an exact count. Online devices
-				// keep their IDs regardless; only offline mappings are culled by gc.
-				let fresh = loop {
-					let candidate = DeviceId::random(&mut rng);
-					if !self.assigned_ids.contains(&candidate) {
-						break candidate;
-					}
-				};
-				self.by_pubkey.insert(pubkey, (fresh, now));
-				self.assigned_ids.insert(fresh);
-				fresh
-			}
-		};
+		let id = self.assign_id(&pubkey, &mut rng);
+		self.stats.saw_device(&self.id_key, &pubkey);
 		let token = Token::random(&mut rng);
 		self.devices.insert(
 			id,
@@ -806,6 +780,55 @@ impl Relay {
 			},
 		);
 		(id, token)
+	}
+
+	/// The `n`th ID candidate for `pubkey`: HMAC-SHA256(id_key, n || pubkey) mapped onto the
+	/// 9-digit range. Candidate 0 is the device's ID; later ones only matter when another
+	/// ONLINE device already holds an earlier candidate (a hash collision).
+	fn derive_id(&self, pubkey: &PublicKey, n: u32) -> DeviceId {
+		use hmac::{KeyInit, Mac};
+		let mut mac = <hmac::Hmac<sha2::Sha256> as KeyInit>::new_from_slice(&self.id_key)
+			.expect("HMAC takes any key length");
+		mac.update(b"pulsar-device-id-v1");
+		mac.update(&n.to_le_bytes());
+		mac.update(pubkey.as_ref());
+		let out = mac.finalize().into_bytes();
+		let v = u64::from_le_bytes(out[..8].try_into().expect("8 bytes"));
+		let span = u64::from(DeviceId::MAX - DeviceId::MIN) + 1;
+		DeviceId(DeviceId::MIN + (v % span) as u32)
+	}
+
+	/// The ID `pubkey` is registered under right now, if it is online.
+	fn live_id(&self, pubkey: &PublicKey) -> Option<DeviceId> {
+		(0..ID_CANDIDATES)
+			.map(|n| self.derive_id(pubkey, n))
+			.find(|id| self.devices.get(id).is_some_and(|d| d.pubkey == *pubkey))
+	}
+
+	/// Stateless ID assignment. A device that is online keeps the ID it has; otherwise it
+	/// takes its first derived candidate that no OTHER online device holds — candidate 0 in
+	/// all but a hash collision, so the same device gets the same ID after any restart.
+	fn assign_id(&self, pubkey: &PublicKey, rng: &mut impl rand::Rng) -> DeviceId {
+		let mut free = None;
+		for n in 0..ID_CANDIDATES {
+			let id = self.derive_id(pubkey, n);
+			match self.devices.get(&id) {
+				Some(d) if d.pubkey == *pubkey => return id,
+				None if free.is_none() => free = Some(id),
+				_ => {}
+			}
+		}
+		if let Some(id) = free {
+			return id;
+		}
+		// Every candidate is held by another online device: practically impossible outside
+		// an attack. Fall back to a random unused ID (not stable, but the device still works).
+		loop {
+			let id = DeviceId::random(rng);
+			if !self.devices.contains_key(&id) {
+				return id;
+			}
+		}
 	}
 
 	fn authed(&self, id: DeviceId, token: Token) -> bool {
@@ -961,13 +984,13 @@ impl Relay {
 	}
 
 	/// The full periodic sweep (run on the slower 60s cadence in [`Self::run`]): expire
-	/// stale devices/sessions AND do the heavier O(by_pubkey) scan + meter reaping.
+	/// stale devices/sessions AND reap idle meters.
 	fn gc(&mut self) {
 		self.gc_at(Self::now());
 	}
 
 	/// A20: the cheap half of GC, run on the tight 10s cadence — expire stale devices and
-	/// sessions only. Kept separate from the O(by_pubkey) scan + meter reaping (which run on
+	/// sessions only. Kept separate from the meter reaping (which runs on
 	/// the slower 60s cadence via [`Self::gc`]) so that O(n) sweep never stalls forwarding.
 	fn gc_devices_sessions(&mut self, now: Instant) {
 		self.devices
@@ -983,52 +1006,13 @@ impl Relay {
 			})
 			.count();
 		self.stats.set_relayed_sessions(relaying);
+		self.stats.set_devices_online(self.devices.len());
 	}
 
 	/// [`Self::gc`] against an explicit `now`, so tests can drive long horizons. Performs the
-	/// FULL sweep (cheap device/session expiry + the heavier stable-ID/meter maintenance).
+	/// FULL sweep (cheap device/session expiry + meter reaping).
 	fn gc_at(&mut self, now: Instant) {
 		self.gc_devices_sessions(now);
-		// The stable-ID map: keep refreshing entries whose device is still registered
-		// (a host online for months must not lose its mapping), and reap entries that
-		// have been offline past PUBKEY_TTL so the map stays bounded under churn. Keep the
-		// `assigned_ids` reverse index in lock-step: drop the id of every reaped mapping.
-		let devices = &self.devices;
-		let assigned_ids = &mut self.assigned_ids;
-		self.by_pubkey.retain(|_, e| {
-			if devices.contains_key(&e.0) {
-				e.1 = now;
-				true
-			} else if now.saturating_duration_since(e.1) < PUBKEY_TTL {
-				true
-			} else {
-				assigned_ids.remove(&e.0);
-				false
-			}
-		});
-		// If a flood has pushed by_pubkey above MAX_PUBKEY_MAPPINGS, evict the oldest
-		// OFFLINE mappings in bulk here — amortised O(n) every 10 s, not O(n) per
-		// registration on the hot path. Online devices are never rotated. We collect
-		// offline candidates (already O(n) to scan), sort by last-used, and drop the
-		// oldest until the map is back below the cap (or no offline candidates remain).
-		if self.by_pubkey.len() >= MAX_PUBKEY_MAPPINGS {
-			let devices = &self.devices;
-			let mut offline: Vec<(Instant, PublicKey, DeviceId)> = self
-				.by_pubkey
-				.iter()
-				.filter(|(_, (id, _))| !devices.contains_key(id))
-				.map(|(pk, (id, last))| (*last, *pk, *id))
-				.collect();
-			// Sort ascending by last-used (oldest first = evict first).
-			offline.sort_unstable_by_key(|(last, _, _)| *last);
-			for (_, pk, id) in offline {
-				if self.by_pubkey.len() < MAX_PUBKEY_MAPPINGS {
-					break;
-				}
-				self.by_pubkey.remove(&pk);
-				self.assigned_ids.remove(&id);
-			}
-		}
 		// Reap idle rate-limit meters so the maps don't grow unbounded.
 		self.user_meters
 			.retain(|_, m| now.saturating_duration_since(m.last_active) < METER_TTL);
@@ -1104,25 +1088,82 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn stable_id_survives_offline_gap_but_pubkey_ttl_bounds_the_map() {
-		let mut relay = Relay::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+	async fn id_is_derived_so_it_survives_restarts() {
 		let addr: SocketAddr = "203.0.113.9:1000".parse().unwrap();
 		let pk: PublicKey = [7u8; 32];
+		let mut relay = Relay::bind("127.0.0.1:0".parse().unwrap())
+			.await
+			.unwrap()
+			.with_id_secret(b"s1");
 		let t0 = Instant::now();
 		let (id, _) = relay.register(addr, pk, None);
-		// A day offline: the device itself is long evicted, but the pubkey→id
-		// mapping survives, so re-registering yields the SAME 9-digit ID.
-		let day = Duration::from_secs(24 * 60 * 60);
-		relay.gc_at(t0 + day);
+		assert!((DeviceId::MIN..=DeviceId::MAX).contains(&id.0));
+		// Offline for a day: the device is evicted, nothing is kept, and it comes back
+		// with the SAME ID.
+		relay.gc_at(t0 + Duration::from_secs(24 * 60 * 60));
 		assert_eq!(relay.device_count(), 0, "offline device must be evicted");
-		let (id2, _) = relay.register(addr, pk, None);
-		assert_eq!(id, id2, "id must be stable across an offline gap");
-		// Offline past PUBKEY_TTL: the mapping is reaped so the map stays bounded.
-		relay.gc_at(t0 + day + PUBKEY_TTL + Duration::from_secs(1));
-		assert!(
-			relay.by_pubkey.is_empty(),
-			"stale pubkey mapping must be reaped"
+		assert_eq!(relay.register(addr, pk, None).0, id);
+		// A fresh process (restart / upgrade) with the same secret: same ID.
+		let mut again = Relay::bind("127.0.0.1:0".parse().unwrap())
+			.await
+			.unwrap()
+			.with_id_secret(b"s1");
+		assert_eq!(again.register(addr, pk, None).0, id);
+		// Another secret: another ID (an operator rotating it renumbers once).
+		let mut other = Relay::bind("127.0.0.1:0".parse().unwrap())
+			.await
+			.unwrap()
+			.with_id_secret(b"s2");
+		assert_ne!(other.register(addr, pk, None).0, id);
+		// No secret: still stable, from the default key.
+		let mut d1 = Relay::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+		let mut d2 = Relay::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+		assert_eq!(d1.register(addr, pk, None).0, d2.register(addr, pk, None).0);
+	}
+
+	// Two ONLINE devices whose derived IDs collide: the first keeps it, the second takes its
+	// next candidate and keeps that while online; once the first leaves it gets its own back.
+	#[tokio::test]
+	async fn colliding_ids_fall_back_to_the_next_candidate() {
+		let mut relay = Relay::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+		let addr: SocketAddr = "203.0.113.9:1000".parse().unwrap();
+		let victim: PublicKey = [9u8; 32];
+		let squatter: PublicKey = [8u8; 32];
+		let own = relay.derive_id(&victim, 0);
+		// Fake the collision: put another device on the victim's ID.
+		relay.devices.insert(
+			own,
+			Device {
+				addr,
+				token: Token::random(&mut rand::rng()),
+				pubkey: squatter,
+				name: None,
+				last_seen: Instant::now(),
+			},
 		);
+		let (fallback, _) = relay.register(addr, victim, None);
+		assert_eq!(fallback, relay.derive_id(&victim, 1));
+		assert_eq!(relay.live_id(&victim), Some(fallback));
+		// Re-registering while online keeps the fallback (no flapping mid-use).
+		assert_eq!(relay.register(addr, victim, None).0, fallback);
+		// Both go offline; the victim returns first and gets its own ID.
+		relay.devices.clear();
+		assert_eq!(relay.register(addr, victim, None).0, own);
+	}
+
+	#[tokio::test]
+	async fn distinct_devices_get_distinct_ids() {
+		let mut relay = Relay::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+		let addr: SocketAddr = "203.0.113.9:1000".parse().unwrap();
+		let mut seen = std::collections::HashSet::new();
+		for i in 0..2000u32 {
+			let mut pk = [0u8; 32];
+			pk[..4].copy_from_slice(&i.to_le_bytes());
+			assert!(
+				seen.insert(relay.register(addr, pk, None).0),
+				"duplicate live id"
+			);
+		}
 	}
 
 	// A SessionId is owned by its creating requester: a second device can't reuse a
@@ -1302,77 +1343,6 @@ mod tests {
 			stored2.chars().all(|c| c == 'ş'),
 			"must not split a codepoint"
 		);
-	}
-
-	// The reverse index stays in lock-step with by_pubkey so minted ids are unique and the
-	// O(1) collision check never produces a duplicate. Re-registering a known pubkey keeps
-	// its id and does NOT grow the index; gc reaping a stale mapping shrinks it.
-	#[tokio::test]
-	async fn assigned_ids_mirrors_by_pubkey_value_set() {
-		let mut relay = Relay::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
-		let t0 = Instant::now();
-		let (id_a, _) = relay.register("203.0.113.1:1".parse().unwrap(), [1u8; 32], None);
-		let (id_b, _) = relay.register("203.0.113.2:2".parse().unwrap(), [2u8; 32], None);
-		assert_ne!(id_a, id_b, "fresh pubkeys must get distinct ids");
-		assert_eq!(relay.assigned_ids.len(), 2);
-		// Re-registering pubkey A keeps its id and does not grow the index.
-		let (id_a2, _) = relay.register("203.0.113.1:9".parse().unwrap(), [1u8; 32], None);
-		assert_eq!(id_a, id_a2);
-		assert_eq!(relay.assigned_ids.len(), 2);
-		assert!(relay.assigned_ids.contains(&id_a) && relay.assigned_ids.contains(&id_b));
-		// After both devices go offline past PUBKEY_TTL, gc reaps the mappings AND the index.
-		relay.gc_at(t0 + PUBKEY_TTL + Duration::from_secs(1));
-		assert!(relay.by_pubkey.is_empty());
-		assert!(
-			relay.assigned_ids.is_empty(),
-			"reverse index must track reaping"
-		);
-	}
-
-	// When by_pubkey hits its size cap, gc() evicts the OLDEST OFFLINE mappings — never an
-	// online device's — so a flood can't grow the map without bound while live devices keep
-	// their stable IDs.  Registration itself no longer blocks on an O(n) scan; the eviction
-	// is amortised into the periodic gc() call that already iterates the map.
-	#[tokio::test]
-	async fn full_pubkey_map_evicts_oldest_offline_not_online() {
-		let mut relay = Relay::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
-		let addr: SocketAddr = "203.0.113.9:1".parse().unwrap();
-		let t0 = Instant::now();
-		// One online device (its device record is live) registered first = oldest mapping.
-		let online_pk: PublicKey = [0xAA; 32];
-		let (online_id, _) = relay.register(addr, online_pk, None);
-		// Fill the map to the cap with OFFLINE mappings (device records removed), each with a
-		// later last-used time than the online one so the online one is the oldest overall.
-		while relay.by_pubkey.len() < MAX_PUBKEY_MAPPINGS {
-			let mut pk = [0u8; 32];
-			let i = relay.by_pubkey.len() as u32;
-			pk[..4].copy_from_slice(&i.to_le_bytes());
-			let (id, _) = relay.register(addr, pk, None);
-			relay.devices.remove(&id); // make it offline
-		}
-		assert_eq!(relay.by_pubkey.len(), MAX_PUBKEY_MAPPINGS);
-		// One more fresh pubkey: the map briefly exceeds the cap until gc() runs (no O(n)
-		// eviction on the hot path).
-		let (new_id, _) = relay.register(addr, [0xBB; 32], None);
-		assert_eq!(
-			relay.by_pubkey.len(),
-			MAX_PUBKEY_MAPPINGS + 1,
-			"map grows by one before gc"
-		);
-		assert!(relay.assigned_ids.contains(&new_id));
-		// After gc() the map is trimmed back to ≤ MAX_PUBKEY_MAPPINGS. The online device's
-		// mapping must survive; only offline stale entries are culled.
-		relay.gc_at(t0 + Duration::from_secs(1));
-		assert!(
-			relay.by_pubkey.len() <= MAX_PUBKEY_MAPPINGS,
-			"gc must trim map back to cap"
-		);
-		assert!(
-			relay.by_pubkey.values().any(|&(v, _)| v == online_id),
-			"online device's mapping must survive eviction"
-		);
-		assert!(relay.assigned_ids.contains(&new_id));
-		let _ = t0;
 	}
 
 	// Register rate-limit is no longer a no-op: flooding Register from one IP eventually

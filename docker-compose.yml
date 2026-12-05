@@ -9,3 +9,8 @@ services:
       # Internal stats for api.pulsardesk.com/status: reachable only on this app's Docker
       # network (the API joins it). The port is deliberately not published.
       PULSAR_RELAY_STATS_BIND: 0.0.0.0:21117
+      # Per relayed session: 20 Mbit/s (also the encoder hint) and 20 GB.
+      PULSAR_RELAY_SESSION_RATE: 20mbit
+      PULSAR_RELAY_SESSION_DATA: 20gb
+      # Keys device-ID derivation (IDs survive redeploys). Set in Coolify; never commit it.
+      PULSAR_RELAY_ID_SECRET: ${PULSAR_RELAY_ID_SECRET:-}

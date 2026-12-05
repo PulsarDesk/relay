@@ -15,13 +15,18 @@ Part of the relay agent docs — index: [`CLAUDE.md`](../../CLAUDE.md).
 
 Single-task UDP event loop, so the registry needs no locks. Stale devices/sessions
 are GC'd (`DEVICE_TTL` 30 s / `SESSION_TTL` 120 s; sweep every 10 s, plus a slow
-60 s pass for pubkey mappings/meters).
+60 s pass for meters).
 
 Also in the code (beyond the three roles above):
 
-- **Stable identity**: `by_pubkey` maps pubkey → DeviceId so a returning device
-  keeps its 9-digit ID (`PUBKEY_TTL` 30 days, `MAX_PUBKEY_MAPPINGS` 100k with
-  oldest-offline eviction).
+- **Stable identity, stateless**: a device's 9-digit ID is DERIVED, not stored —
+  `HMAC-SHA256(id_key, n || pubkey)` mapped onto 100000000..=999999999 (`derive_id`).
+  No pubkey→id table, so a restart or upgrade keeps every ID. `id_key` comes from
+  `--id-secret` / `PULSAR_RELAY_ID_SECRET` (`with_id_secret`); unset = a fixed public key
+  (stable, but computable — fine for LAN/embedded relays). Candidate `n = 0` is the ID;
+  if another ONLINE device holds it (a hash collision, ~n²/1.8e9 pairs) the next free
+  candidate is used and kept while that device stays online (`assign_id`, up to
+  `ID_CANDIDATES` = 8, then random).
 - **Hardening**: protocol-version gate on `Register` (wire-compat `ErrCode::Protocol`
   reply), per-IP Register throttle, anti-reflection caps (`MAX_RELAY_PAYLOAD` 64 KB,
   `MAX_HELLO_LEN` on both `hello` and `answer`, `MAX_NAME_LEN`), session-ownership

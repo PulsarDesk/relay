@@ -77,6 +77,13 @@ struct Args {
 	/// per device or address is exposed, but keep the port on a private network.
 	#[arg(long, env = "PULSAR_RELAY_STATS_BIND")]
 	stats_bind: Option<SocketAddr>,
+
+	/// Secret that keys device-ID derivation. A device's 9-digit ID is computed from its
+	/// public key, so it stays the same across restarts and upgrades with nothing stored.
+	/// Set one on a public relay (any long random string) and keep it: without it IDs are
+	/// still stable, but anyone can compute them. Changing it renumbers every device once.
+	#[arg(long, env = "PULSAR_RELAY_ID_SECRET", hide_env_values = true)]
+	id_secret: Option<String>,
 }
 
 fn opt_rate(v: &Option<String>, what: &str) -> anyhow::Result<Option<u64>> {
@@ -171,7 +178,13 @@ async fn main() -> anyhow::Result<()> {
 		auth.require_e2e,
 	);
 
-	let relay = Relay::bind(addr).await?.with_limits(limits).with_auth(auth);
+	let mut relay = Relay::bind(addr).await?.with_limits(limits).with_auth(auth);
+	match args.id_secret.as_deref().filter(|s| !s.is_empty()) {
+		Some(secret) => relay = relay.with_id_secret(secret.as_bytes()),
+		None => tracing::warn!(
+			"no --id-secret: device IDs are stable but computable by anyone; set PULSAR_RELAY_ID_SECRET on a public relay"
+		),
+	}
 	tracing::info!(
 		%addr, ?limits,
 		password = auth_summary.0, totp = auth_summary.1, require_e2e = auth_summary.2,
