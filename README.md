@@ -41,7 +41,7 @@ It helps two devices find each other, so they can talk **directly**, without any
 
 ### 🔁 Steps in when needed
 When a direct link isn't possible, it passes the traffic along. It can't read it: sessions are end-to-end
-encrypted.
+encrypted (quantum-safe).
 
 </td>
 </tr>
