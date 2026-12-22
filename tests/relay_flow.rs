@@ -5,14 +5,20 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use pulsar_proto::{
-	decode, encode, ClientMsg, DeviceId, ErrCode, RelayMsg, Token, PROTOCOL_VERSION,
+	decode, decode_relay, encode, ClientMsg, DeviceId, ErrCode, RelayMsg, SessionExt, Token,
+	PROTOCOL_VERSION,
 };
-use pulsar_relay::Relay;
+use pulsar_relay::{Limits, Relay};
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
 async fn start_relay() -> SocketAddr {
+	start_with(Limits::default()).await
+}
+
+async fn start_with(limits: Limits) -> SocketAddr {
 	let relay = Relay::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+	let relay = relay.with_limits(limits);
 	let addr = relay.local_addr().unwrap();
 	tokio::spawn(relay.run());
 	addr
@@ -717,4 +723,63 @@ async fn wrong_codes_from_many_sources_are_limited() {
 	let n = nonce(&s, relay).await;
 	let m = refused(login(&s, relay, typed(n, None, Some("x"))).await);
 	assert_eq!(m, BLOCKED);
+}
+
+/// Both ends hear after how many bytes the relay drops their session, and that is what it does:
+/// it counts the payloads of both directions together.
+#[tokio::test]
+async fn both_ends_are_told_the_data_limit() {
+	for limit in [Some(1000), None] {
+		let relay = start_with(Limits {
+			per_session_total: limit,
+			..Default::default()
+		})
+		.await;
+		let (a, b) = (client().await, client().await);
+		let (id_a, token_a) = register(&a, relay, "A").await;
+		let (id_b, token_b) = register(&b, relay, "B").await;
+		let ext = |sock| async move {
+			let mut buf = vec![0u8; 2048];
+			let got = timeout(Duration::from_secs(2), UdpSocket::recv_from(sock, &mut buf));
+			let (n, _) = got.await.expect("an answer").unwrap();
+			// An older client reads the same datagram.
+			let (msg, ext) = decode_relay(&buf[..n]).unwrap();
+			assert_eq!(decode::<RelayMsg>(&buf[..n]).unwrap(), msg);
+			ext
+		};
+		let told = limit.map(|total_bytes| SessionExt { total_bytes });
+		let session = 0x5353;
+		let connect = ClientMsg::Connect {
+			id: id_a,
+			token: token_a,
+			target: id_b,
+			session,
+			hello: vec![1],
+		};
+		send(&a, relay, &connect).await;
+		assert_eq!(ext(&b).await, told);
+		let accept = ClientMsg::Accept {
+			id: id_b,
+			token: token_b,
+			session,
+			answer: vec![2],
+		};
+		send(&b, relay, &accept).await;
+		assert_eq!(ext(&a).await, told);
+
+		let data = |id, token, len| ClientMsg::RelayData {
+			id,
+			token,
+			session,
+			payload: vec![7; len],
+		};
+		send(&a, relay, &data(id_a, token_a, 600)).await;
+		assert!(matches!(recv(&b).await, RelayMsg::RelayData { .. }));
+		send(&b, relay, &data(id_b, token_b, 400)).await;
+		assert!(matches!(recv(&a).await, RelayMsg::RelayData { .. }));
+		send(&a, relay, &data(id_a, token_a, 1)).await;
+		let mut buf = [0u8; 2048];
+		let more = timeout(Duration::from_millis(300), b.recv_from(&mut buf)).await;
+		assert_eq!(more.is_err(), limit.is_some());
+	}
 }

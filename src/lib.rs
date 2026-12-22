@@ -19,8 +19,8 @@ use std::net::{IpAddr, SocketAddr};
 use ahash::AHashMap;
 
 use pulsar_proto::{
-	decode_client, encode, ClientMsg, DeviceId, ErrCode, PublicKey, RegisterExt, RelayMsg,
-	SessionId, Token, MAX_DATAGRAM, PROTOCOL_VERSION,
+	decode_client, encode, encode_session, ClientMsg, DeviceId, ErrCode, PublicKey, RegisterExt,
+	RelayMsg, SessionExt, SessionId, Token, MAX_DATAGRAM, PROTOCOL_VERSION,
 };
 use tokio::net::UdpSocket;
 use tokio::time::{Duration, Instant};
@@ -780,12 +780,15 @@ impl Relay {
 				tracing::info!(%target, target_addr = %tdev.addr, "relay: forwarding Incoming to target");
 				// Notify the target so it can start hole-punching toward the requester.
 				Some((
-					encode(&RelayMsg::Incoming {
-						from: id,
-						from_addr: from,
-						session,
-						hello,
-					}),
+					encode_session(
+						&RelayMsg::Incoming {
+							from: id,
+							from_addr: from,
+							session,
+							hello,
+						},
+						&self.session_ext(),
+					),
 					tdev.addr,
 				))
 			}
@@ -833,13 +836,16 @@ impl Relay {
 				// advertise the per-session forwarding cap so a relayed client starts its
 				// encoder within the pipe (0 = uncapped).
 				Some((
-					encode(&RelayMsg::PeerFound {
-						target: id,
-						target_addr: from,
-						session,
-						answer,
-						rate_cap_kbps: self.session_cap_kbps(),
-					}),
+					encode_session(
+						&RelayMsg::PeerFound {
+							target: id,
+							target_addr: from,
+							session,
+							answer,
+							rate_cap_kbps: self.session_cap_kbps(),
+						},
+						&self.session_ext(),
+					),
 					requester_addr,
 				))
 			}
@@ -1052,6 +1058,14 @@ impl Relay {
 		match self.limits.per_session_bps {
 			Some(bps) => ((bps.saturating_mul(8)) / 1000).min(u32::MAX as u64) as u32,
 			None => 0,
+		}
+	}
+
+	/// What both ends of a session are told about it, behind `PeerFound` and `Incoming`: after how
+	/// many bytes everything of it is dropped. File copies then stop in time, and the picture stays.
+	fn session_ext(&self) -> SessionExt {
+		SessionExt {
+			total_bytes: self.limits.per_session_total.unwrap_or(0),
 		}
 	}
 

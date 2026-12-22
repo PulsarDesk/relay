@@ -111,6 +111,12 @@ cap** instead of blasting its full target into the throttled pipe and waiting ~2
 loss-driven ABR to ramp down. So prefer `--session-rate` when the goal is smooth per-stream
 quality on a metered relay; use `--user-rate`/`--ip-rate` for abuse/DoS volume limits.
 
+**The data limit is told to both ends** (`--session-data`): the relay appends it to the
+`PeerFound` and `Incoming` of the session (`SessionExt` in pulsar-proto; older clients ignore
+it). Once a session has used it up, everything of that session is dropped without a word, the
+picture too. So the apps' file copies stop at three quarters of it and say why; the user can
+continue in a new connection. Clients that predate this copy until the session dies.
+
 Units: rates accept bit (`mbit`/`gbit`/`mbps`, bare `m`/`g` = bits) or byte (`mb`/`gb`,
 `mbyte`) suffixes; sizes accept `mb`/`gb`/`tb` (1000-based) or `mib`/`gib` (1024-based).
 **The same flags/env work for the desktop app's relay mode** (`pulsar --relay
