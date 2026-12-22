@@ -27,6 +27,7 @@ use tokio::time::{Duration, Instant};
 
 mod auth;
 mod limits;
+mod registry;
 mod stats;
 
 pub use stats::{serve_stats, RelayStats};
@@ -37,7 +38,12 @@ pub use auth::{
 	TotpEnrollment,
 };
 pub use limits::{parse_rate, parse_size, Limits};
-use limits::{Meter, METER_TTL};
+use limits::{source_net, AuthThrottle, Meter, METER_TTL};
+use registry::{Devices, Sessions};
+pub use registry::{
+	DEFAULT_MAX_DEVICES_PER_SOURCE, MAX_SESSIONS, MAX_SESSIONS_PER_DEVICE,
+	MAX_SESSIONS_PER_DEVICE_BUSY, MAX_SESSIONS_PER_SOURCE_BUSY,
+};
 
 /// How long a device may go without a heartbeat before it's reaped.
 pub const DEVICE_TTL: Duration = Duration::from_secs(30);
@@ -100,6 +106,10 @@ fn effective_buf(reported: usize) -> usize {
 /// are computable by anyone (fine for a LAN / embedded relay).
 const DEFAULT_ID_KEY: [u8; 32] = *b"pulsar-relay-default-id-key-v1!!";
 
+/// Sent with [`ErrCode::BadAuth`] while a source is over the login limit. Clients compare this
+/// text to tell it from a wrong credential: keep it.
+const TOO_MANY_ATTEMPTS: &str = "too many attempts, try again later";
+
 /// Don't log the same session's address moves more often than this.
 const MOVE_LOG_EVERY: Duration = Duration::from_secs(10);
 
@@ -115,12 +125,20 @@ struct Device {
 	/// Registered with a valid proof of possession of `pubkey`. A proven device can't be
 	/// displaced by a registration that carries no proof.
 	proven: bool,
+	/// The network it registered from (see `limits::source_net`), for the per-source cap.
+	source: IpAddr,
+	/// The address its sessions were last moved to by a heartbeat, and when.
+	synced: SocketAddr,
+	synced_at: Option<Instant>,
 }
 
 #[derive(Debug, Clone)]
 struct Session {
 	requester: DeviceId,
 	requester_addr: SocketAddr,
+	/// The network the requester registered from, for the per-source cap. Not taken from the
+	/// Connect: only the registration's reply shows that the address is real.
+	source: IpAddr,
 	target: DeviceId,
 	target_addr: SocketAddr,
 	last_seen: Instant,
@@ -176,14 +194,17 @@ pub struct Relay {
 	sock: UdpSocket,
 	// B12: ahash-backed maps below (AHashMap) — randomly seeded so an attacker
 	// can't grief us with colliding keys, but faster than std SipHash on the hot path.
-	devices: AHashMap<DeviceId, Device>,
-	sessions: AHashMap<SessionId, Session>,
+	devices: Devices,
+	sessions: Sessions,
 	/// HMAC key that derives a device's 9-digit ID from its public key (see
 	/// [`Self::derive_id`]). Stateless: the same key gives every device the same ID after a
 	/// restart or an upgrade, with no pubkey→id table to keep or persist. Default: a fixed
 	/// public key (stable IDs, but anyone can compute them); a public relay sets its own
 	/// secret with [`Self::with_id_secret`] so an ID can't be targeted by grinding keypairs.
 	id_key: [u8; 32],
+	/// Mixed into the access-key signature, from the same operator secret as `id_key`
+	/// ([`Self::with_id_secret`]). `None` = keys are signed from the credentials alone.
+	key_secret: Option<[u8; 32]>,
 	/// Refuse registrations without a proof of key possession (`--require-pop`).
 	require_pop: bool,
 	/// Operator bandwidth limits (default: unlimited — see [`Limits`]).
@@ -194,6 +215,8 @@ pub struct Relay {
 	/// Random per-process secret keying the stateless challenge nonce. Never leaves the
 	/// relay; regenerated on restart (a restart just re-challenges in-flight registrations).
 	server_secret: [u8; 32],
+	/// Brute-force limit on the interactive relay credentials.
+	auth_throttle: AuthThrottle,
 	/// Per-device + per-IP rate/volume meters (only populated when a limit is set).
 	user_meters: AHashMap<DeviceId, Meter>,
 	ip_meters: AHashMap<IpAddr, Meter>,
@@ -249,13 +272,15 @@ impl Relay {
 		rand::Rng::fill_bytes(&mut rand::rng(), &mut server_secret);
 		Ok(Self {
 			sock,
-			devices: AHashMap::new(),
-			sessions: AHashMap::new(),
+			devices: Devices::default(),
+			sessions: Sessions::default(),
 			id_key: DEFAULT_ID_KEY,
+			key_secret: None,
 			require_pop: false,
 			limits: Limits::default(),
 			auth: RelayAuth::default(),
 			server_secret,
+			auth_throttle: AuthThrottle::default(),
 			user_meters: AHashMap::new(),
 			ip_meters: AHashMap::new(),
 			session_meters: AHashMap::new(),
@@ -273,14 +298,25 @@ impl Relay {
 		self
 	}
 
-	/// Key device-ID derivation with an operator secret (builder). Any length; it is hashed
-	/// to the HMAC key. Keep it stable: changing it gives every device a new ID once.
+	/// Key device-ID derivation and the access-key signature with an operator secret (builder).
+	/// Use a long random string; it is hashed to the HMAC keys. Keep it stable: changing it
+	/// gives every device a new ID once, and on a relay with credentials every device has to
+	/// log in once more.
 	pub fn with_id_secret(mut self, secret: &[u8]) -> Self {
 		use sha2::Digest;
 		let mut h = sha2::Sha256::new();
 		h.update(b"pulsar-relay-id-secret-v1");
 		h.update(secret);
 		self.id_key = h.finalize().into();
+		self.key_secret = Some(auth::key_secret_from(secret));
+		self
+	}
+
+	/// Devices that may be registered from one source address at once (IPv6: one /64); builder,
+	/// default [`DEFAULT_MAX_DEVICES_PER_SOURCE`], 0 = unlimited. Raise it when a proxy in front
+	/// of the relay makes every client appear under one address.
+	pub fn with_max_devices_per_source(mut self, max: usize) -> Self {
+		self.devices.max_per_source = max;
 		self
 	}
 
@@ -501,14 +537,57 @@ impl Relay {
 				// it then gets a durable access key so it is never prompted again. A device
 				// that authenticated WITH a key keeps the one it has (KeyOk).
 				let mut issue_key = false;
-				match auth::check(
+				let now = Self::now();
+				let mut proof = proof;
+				// Without an operator secret, a password-only relay signs access keys from the
+				// password alone, so an unknown key counts as a password guess: a source that
+				// sent too many of them is asked to log in instead. Keys of the other relays
+				// can't be computed from a guess.
+				if self.key_secret.is_none() && self.auth.is_password_only() {
+					if let Some(p) = proof.as_mut() {
+						if let Some(key) = p.key.take() {
+							if !self.auth_throttle.keys_blocked(from.ip(), proven, now) {
+								if auth::key_is_valid(&self.auth, None, &key, &pubkey) {
+									p.key = Some(key);
+								} else {
+									self.auth_throttle.key_failed(
+										from.ip(),
+										proven,
+										(&pubkey, &key),
+										now,
+									);
+								}
+							}
+						}
+					}
+				}
+				let checked = auth::check(
 					&self.auth,
+					self.key_secret.as_ref(),
 					proof.as_ref(),
 					&self.server_secret,
 					from.ip(),
 					Self::unix_now(),
 					&pubkey,
-				) {
+				);
+				// Always-on limit on typed credentials. While a source is blocked, right and wrong
+				// ones get the same answer.
+				if self.auth.needs_credential()
+					&& matches!(checked, AuthCheck::Ok | AuthCheck::Bad { .. })
+				{
+					if self.auth_throttle.blocked(from.ip(), now) {
+						tracing::warn!(%from, "register: too many failed logins, not checked");
+						return Some((Self::err(ErrCode::BadAuth, TOO_MANY_ATTEMPTS), from));
+					}
+					if let (AuthCheck::Bad { wrong_code }, Some(p)) = (&checked, &proof) {
+						// The same code can be right in a later time step: the step is part of
+						// the guess, so only a repeated datagram counts once.
+						let guess = (p.nonce, p.password, &p.totp, Self::unix_now() / 30);
+						self.auth_throttle
+							.failed(from.ip(), guess, *wrong_code, now);
+					}
+				}
+				match checked {
 					AuthCheck::Ok => issue_key = self.auth.needs_credential(),
 					AuthCheck::KeyOk => {}
 					AuthCheck::Challenge { password, totp } => {
@@ -524,13 +603,26 @@ impl Relay {
 							from,
 						));
 					}
-					AuthCheck::Bad => {
+					AuthCheck::Bad { .. } => {
 						tracing::warn!(%from, "register: auth failed (bad credential)");
 						return Some((
 							Self::err(ErrCode::BadAuth, "relay authentication failed"),
 							from,
 						));
 					}
+				}
+				if !self
+					.devices
+					.admit(self.live_id(&pubkey), from.ip(), proven, now)
+				{
+					tracing::warn!(%from, proven, "register: too many devices from this address");
+					return Some((
+						Self::err(
+							ErrCode::RelayFull,
+							"too many devices are registered from this address",
+						),
+						from,
+					));
 				}
 				let (id, token) = self.register_with(from, pubkey, name, proven);
 				tracing::info!(%id, %from, "device registered");
@@ -542,8 +634,14 @@ impl Relay {
 						// Hand out the durable access key on the registration that just
 						// passed the password/2FA prompt, so the client can store it and
 						// never prompt again (until the operator rotates the credentials).
-						auth_key: issue_key
-							.then(|| auth::issue_key(&self.auth, &pubkey, Self::unix_now())),
+						auth_key: issue_key.then(|| {
+							auth::issue_key(
+								&self.auth,
+								self.key_secret.as_ref(),
+								&pubkey,
+								Self::unix_now(),
+							)
+						}),
 					}),
 					from,
 				))
@@ -551,21 +649,29 @@ impl Relay {
 
 			ClientMsg::Heartbeat { id, token } => {
 				if self.authed(id, token) {
+					let now = Self::now();
 					let mut moved = false;
 					if let Some(dev) = self.devices.get_mut(&id) {
-						moved = dev.addr != from;
 						dev.addr = from;
-						dev.last_seen = Self::now();
+						dev.last_seen = now;
+						moved = dev.synced != from
+							&& dev
+								.synced_at
+								.is_none_or(|t| now.duration_since(t) >= MIN_MOVE_GAP);
+						if moved {
+							dev.synced = from;
+							dev.synced_at = Some(now);
+						}
 					}
 					// The device's address changed (roaming / NAT remap): move its live relay
 					// sessions too, so a side that only receives (no RelayData of its own yet)
 					// gets its traffic again. Token-authenticated like the RelayData rebind;
-					// scanned only on a change, not on every heartbeat.
+					// walked only on a change, at most once per `MIN_MOVE_GAP`, and only over the
+					// device's own sessions.
 					if moved {
-						let now = Self::now();
-						for s in self.sessions.values_mut() {
+						self.sessions.for_device(id, |s| {
 							rebind_member(s, id, from, now);
-						}
+						});
 						tracing::info!(%id, new = %from, "relay: device moved — its sessions follow");
 					}
 					tracing::debug!(%id, "heartbeat");
@@ -607,9 +713,11 @@ impl Relay {
 					));
 				}
 				// keep requester's observed addr fresh
+				let mut source = source_net(from.ip());
 				if let Some(dev) = self.devices.get_mut(&id) {
 					dev.addr = from;
 					dev.last_seen = Self::now();
+					source = dev.source;
 				}
 				tracing::info!(requester = %id, %target, "relay: Connect request received");
 				let Some(tdev) = self.devices.get(&target).cloned() else {
@@ -642,6 +750,17 @@ impl Relay {
 					return None;
 				}
 				if !self.sessions.contains_key(&session) {
+					let max_devices = self.devices.max_per_source;
+					if !self
+						.sessions
+						.make_room(id, source, max_devices, Self::now())
+					{
+						tracing::warn!(requester = %id, sessions = self.sessions.len(), "relay: Connect refused, too many open sessions");
+						return Some((
+							Self::err(ErrCode::RelayFull, "too many open sessions"),
+							from,
+						));
+					}
 					self.stats.add_connection();
 				}
 				self.sessions.insert(
@@ -649,6 +768,7 @@ impl Relay {
 					Session {
 						requester: id,
 						requester_addr: from,
+						source,
 						target,
 						target_addr: tdev.addr,
 						last_seen: Self::now(),
@@ -804,8 +924,7 @@ impl Relay {
 			ClientMsg::Bye { id, token } => {
 				if self.authed(id, token) {
 					self.devices.remove(&id);
-					self.sessions
-						.retain(|_, s| s.requester != id && s.target != id);
+					self.sessions.remove_device(id);
 				}
 				None
 			}
@@ -857,6 +976,9 @@ impl Relay {
 				name,
 				last_seen: Self::now(),
 				proven,
+				source: source_net(addr.ip()),
+				synced: addr,
+				synced_at: None,
 			},
 		);
 		(id, token)
@@ -1073,10 +1195,18 @@ impl Relay {
 	/// sessions only. Kept separate from the meter reaping (which runs on
 	/// the slower 60s cadence via [`Self::gc`]) so that O(n) sweep never stalls forwarding.
 	fn gc_devices_sessions(&mut self, now: Instant) {
+		self.auth_throttle.gc(now);
 		self.devices
-			.retain(|_, d| now.duration_since(d.last_seen) < DEVICE_TTL);
+			.retain(|d| now.duration_since(d.last_seen) < DEVICE_TTL);
 		self.sessions
-			.retain(|_, s| now.duration_since(s.last_seen) < SESSION_TTL);
+			.retain(|s| now.duration_since(s.last_seen) < SESSION_TTL);
+		if self.sessions.len() >= MAX_SESSIONS / 2 {
+			tracing::warn!(
+				sessions = self.sessions.len(),
+				max = MAX_SESSIONS,
+				"relay: many open sessions, the per-device limit is reduced"
+			);
+		}
 		let relaying = self
 			.sessions
 			.values()
@@ -1119,6 +1249,7 @@ mod tests {
 		let mut sess = Session {
 			requester: DeviceId(111_111_111),
 			requester_addr: a(1),
+			source: a(1).ip(),
 			target: DeviceId(222_222_222),
 			target_addr: a(2),
 			last_seen: t0,
@@ -1159,6 +1290,229 @@ mod tests {
 			Some(a(3))
 		);
 		assert_eq!(sess.requester_addr, a(1));
+	}
+
+	fn connect(id: DeviceId, token: Token, target: DeviceId, session: SessionId) -> Vec<u8> {
+		encode(&ClientMsg::Connect {
+			id,
+			token,
+			target,
+			session,
+			hello: vec![0; 64],
+		})
+	}
+
+	fn code(reply: Option<(Vec<u8>, SocketAddr)>) -> Option<ErrCode> {
+		match decode(&reply?.0).unwrap() {
+			RelayMsg::Error { code, .. } => Some(code),
+			_ => None,
+		}
+	}
+
+	async fn open_relay() -> Relay {
+		Relay::bind("127.0.0.1:0".parse().unwrap()).await.unwrap()
+	}
+
+	#[tokio::test]
+	async fn sessions_per_device_are_capped_and_idle_ones_make_room() {
+		let mut relay = open_relay().await;
+		let a: SocketAddr = "203.0.113.1:1".parse().unwrap();
+		let b: SocketAddr = "203.0.113.2:2".parse().unwrap();
+		let (ia, ta) = relay.register(a, [1; 32], None);
+		let (ib, tb) = relay.register(b, [2; 32], None);
+		for s in 0..MAX_SESSIONS_PER_DEVICE as u64 {
+			assert_eq!(code(relay.handle(&connect(ia, ta, ib, s), a)), None);
+		}
+		let full = Some(ErrCode::RelayFull);
+		assert_eq!(code(relay.handle(&connect(ia, ta, ib, 1000), a)), full);
+		assert_eq!(relay.sessions.len(), MAX_SESSIONS_PER_DEVICE);
+		// A retry of an existing one is fine, and the target's own room is untouched.
+		assert_eq!(code(relay.handle(&connect(ia, ta, ib, 5), a)), None);
+		assert_eq!(code(relay.handle(&connect(ib, tb, ia, 2000), b)), None);
+		// Two idle sessions: the oldest makes room, the other one stays.
+		let ago = |s| Instant::now().checked_sub(Duration::from_secs(s)).unwrap();
+		relay.sessions.get_mut(&7).unwrap().last_seen = ago(90);
+		relay.sessions.get_mut(&8).unwrap().last_seen = ago(100);
+		assert_eq!(code(relay.handle(&connect(ia, ta, ib, 1000), a)), None);
+		assert!(!relay.sessions.contains_key(&8));
+		assert!(relay.sessions.contains_key(&7));
+		assert!(relay.sessions.contains_key(&1000));
+	}
+
+	#[tokio::test]
+	async fn leaving_drops_only_the_devices_own_sessions() {
+		let mut relay = open_relay().await;
+		let a: SocketAddr = "203.0.113.1:1".parse().unwrap();
+		let (ia, ta) = relay.register(a, [1; 32], None);
+		let (ib, tb) = relay.register(a, [2; 32], None);
+		let (ic, tc) = relay.register(a, [3; 32], None);
+		relay.handle(&connect(ia, ta, ib, 1), a);
+		relay.handle(&connect(ic, tc, ia, 2), a);
+		relay.handle(&connect(ib, tb, ic, 3), a);
+		relay.handle(&connect(ia, ta, ia, 4), a); // to itself
+		relay.handle(&encode(&ClientMsg::Bye { id: ia, token: ta }), a);
+		assert_eq!(relay.sessions.keys().copied().collect::<Vec<_>>(), [3]);
+		relay.gc_at(Instant::now() + SESSION_TTL * 2);
+		assert!(relay.sessions.is_empty() && relay.sessions.indexes_are_empty());
+		assert!(relay.devices.is_empty() && relay.devices.indexes_are_empty());
+	}
+
+	/// A re-Connect of a session to another target moves it to that device's index.
+	#[tokio::test]
+	async fn a_session_follows_its_new_target() {
+		let mut relay = open_relay().await;
+		let a: SocketAddr = "203.0.113.1:1".parse().unwrap();
+		let b: SocketAddr = "203.0.113.2:2".parse().unwrap();
+		let (ia, ta) = relay.register(a, [1; 32], None);
+		let (ib, tb) = relay.register(b, [2; 32], None);
+		let (ic, tc) = relay.register(b, [3; 32], None);
+		relay.handle(&connect(ia, ta, ib, 1), a);
+		relay.handle(&connect(ia, ta, ic, 1), a);
+		relay.handle(&encode(&ClientMsg::Bye { id: ib, token: tb }), b);
+		assert!(relay.sessions.contains_key(&1));
+		let moved: SocketAddr = "203.0.113.9:9".parse().unwrap();
+		relay.handle(&encode(&ClientMsg::Heartbeat { id: ic, token: tc }), moved);
+		assert_eq!(relay.sessions[&1].target_addr, moved);
+	}
+
+	/// A device whose address flips on every heartbeat moves its sessions once per gap, and
+	/// they end up at its last address.
+	#[tokio::test]
+	async fn heartbeat_moves_are_rate_limited_but_not_lost() {
+		let mut relay = open_relay().await;
+		let a = |p: u16| SocketAddr::from(([203, 0, 113, 1], p));
+		let (ia, ta) = relay.register(a(1), [1; 32], None);
+		let (ib, _) = relay.register(a(100), [2; 32], None);
+		relay.handle(&connect(ia, ta, ib, 1), a(1));
+		let beat = encode(&ClientMsg::Heartbeat { id: ia, token: ta });
+		relay.handle(&beat, a(2));
+		relay.handle(&beat, a(3));
+		assert_eq!(relay.sessions[&1].requester_addr, a(2));
+		// The device stays at the third address; a later heartbeat catches up.
+		let ago = Instant::now().checked_sub(MIN_MOVE_GAP).unwrap();
+		relay.devices.get_mut(&ia).unwrap().synced_at = Some(ago);
+		relay.sessions.get_mut(&1).unwrap().member_moved = [Some(ago), None];
+		relay.handle(&beat, a(3));
+		assert_eq!(relay.sessions[&1].requester_addr, a(3));
+	}
+
+	/// Heartbeats stay cheap with the session table at its cap: what a device pays depends on
+	/// its own sessions only.
+	#[tokio::test]
+	async fn heartbeats_do_not_walk_other_devices_sessions() {
+		let mut relay = open_relay().await;
+		let a = |p: u16| SocketAddr::from(([203, 0, 113, 1], p));
+		let (ia, ta) = relay.register(a(1), [1; 32], None);
+		let now = Instant::now();
+		for s in 0..MAX_SESSIONS as u64 {
+			let peer = |n: u64| DeviceId(200_000_000 + (n % 5000) as u32);
+			relay.sessions.insert(
+				s,
+				Session {
+					requester: peer(s),
+					requester_addr: a(9),
+					source: a(9).ip(),
+					target: peer(s + 1),
+					target_addr: a(9),
+					last_seen: now,
+					moved_at: None,
+					member_moved: [None, None],
+					relayed_at: None,
+				},
+			);
+		}
+		// Full: nobody opens a new session, not even a device that has none.
+		assert_eq!(
+			code(relay.handle(&connect(ia, ta, ia, u64::MAX), a(1))),
+			Some(ErrCode::RelayFull)
+		);
+		let beat = encode(&ClientMsg::Heartbeat { id: ia, token: ta });
+		let t = std::time::Instant::now();
+		for i in 0..2000u16 {
+			relay.devices.get_mut(&ia).unwrap().synced_at = None;
+			relay.handle(&beat, a(10 + i));
+		}
+		let each = t.elapsed() / 2000;
+		println!("heartbeat with {} sessions: {each:?}", relay.sessions.len());
+		assert!(each < Duration::from_micros(200), "{each:?}");
+	}
+
+	/// One network cannot fill the session table, however many addresses and devices it has.
+	#[tokio::test]
+	async fn one_network_cannot_use_up_all_sessions() {
+		let mut relay = open_relay().await;
+		let user: SocketAddr = "203.0.113.1:1".parse().unwrap();
+		let (iu, tu) = relay.register(user, [1; 32], None);
+		// Every device has its own /64 (a source of its own for the device limit) in one /48.
+		let mut sid = 0;
+		for n in 0..8000u32 {
+			let from = SocketAddr::from(([0x2001, 0xdb8, 1, n as u16, 0, 0, 0, 1], 1));
+			let mut pk = [0xee; 32];
+			pk[..4].copy_from_slice(&n.to_be_bytes());
+			let (id, token) = relay.register(from, pk, None);
+			for _ in 0..MAX_SESSIONS_PER_DEVICE {
+				sid += 1;
+				if code(relay.handle(&connect(id, token, id, sid), from)).is_some() {
+					break;
+				}
+			}
+		}
+		println!("sessions held by one /48: {}", relay.sessions.len());
+		assert!(relay.sessions.len() <= MAX_SESSIONS / 2);
+		assert_eq!(
+			code(relay.handle(&connect(iu, tu, iu, u64::MAX), user)),
+			None,
+			"others still connect"
+		);
+		// With the limit per source switched off, sources are not limited here either.
+		relay.devices.max_per_source = 0;
+		let from = SocketAddr::from(([0x2001, 0xdb8, 1, 9, 0, 0, 0, 1], 1));
+		let (id, token) = relay.register(from, [2; 32], None);
+		assert_eq!(code(relay.handle(&connect(id, token, id, 0), from)), None);
+	}
+
+	#[tokio::test]
+	async fn devices_per_source_are_capped_and_stale_ones_make_room() {
+		let mut relay = open_relay().await.with_max_devices_per_source(3);
+		let a: SocketAddr = "203.0.113.1:1".parse().unwrap();
+		let b: SocketAddr = "203.0.113.2:1".parse().unwrap();
+		let reg =
+			|relay: &mut Relay, n: u8, from| code(relay.handle(&reg_bytes([n; 32], None), from));
+		let full = Some(ErrCode::RelayFull);
+		for n in 1..=3 {
+			assert_eq!(reg(&mut relay, n, a), None);
+		}
+		assert_eq!(reg(&mut relay, 4, a), full);
+		assert_eq!(
+			reg(&mut relay, 4, b),
+			None,
+			"another source has its own room"
+		);
+		assert_eq!(
+			reg(&mut relay, 2, a),
+			None,
+			"an online device registers again"
+		);
+		// Spoofable registrations do not take the room of devices that proved their key.
+		let sk = x25519_dalek::StaticSecret::from([5u8; 32]);
+		let pk = x25519_dalek::PublicKey::from(&sk).to_bytes();
+		let (nonce, relay_pk) = challenge(&mut relay, pk, a);
+		let proof = reg_bytes(pk, Some(answer(&sk, nonce, relay_pk)));
+		assert_eq!(code(relay.handle(&proof, a)), None);
+		// A device that stopped sending heartbeats gives way (looked for once per second).
+		let id = relay.live_id(&[1; 32]).unwrap();
+		relay.devices.get_mut(&id).unwrap().last_seen =
+			Instant::now().checked_sub(Duration::from_secs(21)).unwrap();
+		assert_eq!(reg(&mut relay, 5, a), full);
+		tokio::time::sleep(Duration::from_millis(1100)).await;
+		assert_eq!(reg(&mut relay, 5, a), None);
+		assert!(relay.live_id(&[1; 32]).is_none());
+		assert_eq!(relay.device_count(), 5);
+
+		let mut open = open_relay().await.with_max_devices_per_source(0);
+		for n in 0..200 {
+			assert_eq!(reg(&mut open, n, a), None);
+		}
 	}
 
 	#[test]
@@ -1223,6 +1577,9 @@ mod tests {
 				name: None,
 				last_seen: Instant::now(),
 				proven: false,
+				source: addr.ip(),
+				synced: addr,
+				synced_at: None,
 			},
 		);
 		let (fallback, _) = relay.register(addr, victim, None);
@@ -1231,7 +1588,7 @@ mod tests {
 		// Re-registering while online keeps the fallback (no flapping mid-use).
 		assert_eq!(relay.register(addr, victim, None).0, fallback);
 		// Both go offline; the victim returns first and gets its own ID.
-		relay.devices.clear();
+		relay.devices.retain(|_| false);
 		assert_eq!(relay.register(addr, victim, None).0, own);
 	}
 

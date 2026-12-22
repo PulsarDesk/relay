@@ -46,6 +46,9 @@ upgrades with nothing stored. On a public relay set `--id-secret` / `PULSAR_RELA
 to a long random string and keep it: without it anyone can compute a pubkey's ID offline and
 grind keypairs for a chosen one. Changing the secret renumbers every device once.
 
+The same secret also goes into the signature of the durable access keys (see Authentication).
+On a relay with a password or 2FA, setting or changing it asks every device to log in once more.
+
 ### Proof of key possession (`--require-pop`)
 
 Current clients prove at registration that they hold the private key of the public key they
@@ -68,6 +71,22 @@ sketch keeps only leading-zero runs of a keyed hash, so no device can be read ba
 own task, off the UDP event loop. Keep the port private: the official relay binds `0.0.0.0:21117`
 inside its container without publishing it, and the API (`PulsarDesk/api`, pulsardesk.com/status)
 reads it over the relay app's Docker network.
+
+### Table limits (always on)
+
+- **Devices per source address** (IPv6: per /64): 1024, set with `--max-devices-per-ip` /
+  `PULSAR_RELAY_MAX_DEVICES_PER_IP`, 0 = unlimited. Raise it when a proxy in front of the relay
+  makes every client appear under one address. At the cap, devices silent for 20 s make room;
+  devices that are online stay and can register again. Devices with and without a proof of key
+  possession are counted apart, because only the proof shows that the address is real.
+- **Sessions** (`src/registry.rs`): 64 opened per device, 100 000 in total, and 8 per device
+  while more than half of the total is in use (the relay logs a WARN then). In that state one
+  IPv4 address or IPv6 /48 may also hold no more than 1024 (or `--max-devices-per-ip`, if that
+  is higher; no limit at 0), so one network cannot keep everybody else out. At a cap, a
+  device's own sessions that were idle for 65 s make room, oldest first. Incoming sessions do
+  not count for the target.
+
+A refused registration or Connect gets `ErrCode::RelayFull`.
 
 ### Bandwidth limits (operator, optional — default unlimited)
 
@@ -137,7 +156,31 @@ refuse to rendezvous a `Connect` that isn't carrying a real handshake.
 replays, so a user is prompted only on a device's first connection. The key is
 `hex(issued_at || mac)`, bound to the device's pubkey, valid 365 days, and signed by a key
 DERIVED from the relay's current credentials — keys survive a restart, and changing the
-password or TOTP secret invalidates every key ever issued. No key database.
+password or TOTP secret invalidates every key ever issued. No key database. With
+`--id-secret` the signature also depends on that secret, so its strength does not depend on the
+password. Set one, or use a long random password, on a relay that has a password and no 2FA.
+
+**Login limits** (`limits::AuthThrottle`, always on when a credential is set), per 5 minutes:
+
+- 5 wrong logins per source (IPv4 address or IPv6 /64; 20 per IPv6 /48). While blocked, every
+  login from there gets `BadAuth` "too many attempts, try again later", right or wrong.
+- 100 wrong 2FA codes over all sources. With a password as well, only people who know the
+  password can use this up. On a relay with 2FA alone anyone can, which delays new logins, so
+  combine 2FA with a password.
+- On a relay with a password, no 2FA and no `--id-secret`: 10 different unknown access keys per
+  source. Above that, keys from there are not checked and the device is asked for the password.
+
+After a password change, a device whose user typed the old password in the same run keeps sending
+it on every heartbeat (app versions up to desktop 0.48.x / mobile 0.29.x / PS5 0.8.x) and so blocks
+new logins from its address. Quit or restart Pulsar on such devices.
+
+These limits, and the device limit, need the real client address. If the relay sees every client
+under one address (some proxies, Docker's userland proxy, Docker Desktop), five wrong logins block
+everybody's login. Use host networking or run the binary directly there.
+
+Devices that hold a valid key are not affected by the first two. People behind one shared
+address share its limit. There is no total for wrong passwords (it would let anyone lock
+everybody out), so use a long random password.
 
 It's a single self-contained binary — easy to self-host. Docker (static musl
 build, `scratch` base; release.yml publishes amd64+arm64 to GHCR on release):

@@ -45,7 +45,10 @@ Also in the code (beyond the three roles above):
 
 - `src/lib.rs` — the `Relay` (bind / run / handlers / registry) + ~10 in-crate
   `#[tokio::test]` unit tests.
-- `src/limits.rs` — `Limits` + `parse_rate`/`parse_size` (unit-tested).
+- `src/registry.rs` — the device and session tables with their per-source / per-device
+  indexes and caps (unit-tested).
+- `src/limits.rs` — `Limits` + `parse_rate`/`parse_size`, the login limit `AuthThrottle`
+  (unit-tested).
 - `src/auth.rs` — `RelayAuth` (password / TOTP / require-E2E), the stateless challenge
   nonce, durable access keys (`issue_key`), RFC 6238 TOTP + base32, and the QR/manual-code enrollment helpers (unit-tested).
 - `src/main.rs` — clap CLI (`--bind` / `--host` / `--port`, the six limit flags, the

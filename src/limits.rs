@@ -1,6 +1,10 @@
 //! Operator bandwidth limiting: rate/size parsing, [`Limits`], and the per-key
 //! token-bucket + running-total [`Meter`] applied to relayed traffic.
 
+use std::hash::Hash;
+use std::net::IpAddr;
+
+use ahash::AHashMap;
 use tokio::time::{Duration, Instant};
 
 /// How long a rate-limit meter lingers without traffic before it's reaped.
@@ -134,6 +138,160 @@ impl Meter {
 	}
 }
 
+/// The network that counts as one source: an IPv4 address, or an IPv6 /64 (what one customer
+/// gets at least).
+pub(crate) fn source_net(ip: IpAddr) -> IpAddr {
+	prefix(ip, 4)
+}
+
+/// The widest network one party can easily hold: an IPv4 address, or an IPv6 /48.
+pub(crate) fn wide_net(ip: IpAddr) -> IpAddr {
+	prefix(ip, 3)
+}
+
+/// `ip` with only its first `groups` 16-bit IPv6 groups; an IPv4 (also IPv4-mapped) address
+/// unchanged.
+fn prefix(ip: IpAddr, groups: usize) -> IpAddr {
+	match ip {
+		IpAddr::V6(v6) if v6.to_ipv4_mapped().is_none() => {
+			let mut s = v6.segments();
+			s[groups..].fill(0);
+			IpAddr::from(s)
+		}
+		ip => ip.to_canonical(),
+	}
+}
+
+/// How long failures count, from a source's last one.
+const AUTH_FAIL_WINDOW: Duration = Duration::from_secs(300);
+/// Wrong logins (password / 2FA code) one source may send per window.
+const LOGIN_FAILS: usize = 5;
+/// Different unknown access keys one source may send per window. More than logins: after the
+/// operator changed the password, every device behind one address sends its old key once.
+const KEY_FAILS: usize = 10;
+/// Wrong 2FA codes all sources together may send per window. A code has only six digits, so a
+/// limit per source is not enough for it.
+const CODE_FAILS_TOTAL: u32 = 100;
+/// An IPv6 /48 is easy to get and holds 65536 sources: together they may fail this many times
+/// as often as one.
+const WIDE_FACTOR: usize = 4;
+/// Sources remembered per table. When it is full, unknown sources are treated as blocked.
+const MAX_SOURCES: usize = 65_536;
+
+/// Different failed guesses per source.
+#[derive(Debug, Default)]
+struct Strikes(AHashMap<(IpAddr, bool), (Vec<u64>, Instant)>);
+
+impl Strikes {
+	/// The counters `ip` falls under, with the limit of each: itself, and for IPv6 its /48.
+	fn buckets(ip: IpAddr, max: usize) -> impl Iterator<Item = ((IpAddr, bool), usize)> {
+		let (net, wide) = (source_net(ip), wide_net(ip));
+		let wide = net.is_ipv6().then_some(((wide, true), max * WIDE_FACTOR));
+		std::iter::once(((net, false), max)).chain(wide)
+	}
+
+	fn blocked(&self, ip: IpAddr, max: usize, now: Instant) -> bool {
+		Self::buckets(ip, max).any(|(k, max)| match self.0.get(&k) {
+			Some((seen, at)) => {
+				seen.len() >= max && now.saturating_duration_since(*at) < AUTH_FAIL_WINDOW
+			}
+			None => self.0.len() >= MAX_SOURCES,
+		})
+	}
+
+	/// Count a failed guess. False when this source already sent the very same one: a repeated
+	/// guess tells nobody anything new.
+	fn add(&mut self, ip: IpAddr, max: usize, guess: u64, now: Instant) -> bool {
+		let mut new = false;
+		for (k, _) in Self::buckets(ip, max) {
+			let (seen, at) = self.0.entry(k).or_insert_with(|| (Vec::new(), now));
+			if now.saturating_duration_since(*at) >= AUTH_FAIL_WINDOW {
+				seen.clear();
+			}
+			if !seen.contains(&guess) {
+				seen.push(guess);
+				*at = now;
+				new = true;
+			}
+		}
+		new
+	}
+
+	fn gc(&mut self, now: Instant) {
+		self.0
+			.retain(|_, (_, at)| now.saturating_duration_since(*at) < AUTH_FAIL_WINDOW);
+	}
+}
+
+/// Limit on guesses at the relay credentials. Always on when the relay has credentials, unlike
+/// the operator's optional traffic [`Limits`].
+///
+/// - Logins are counted per source. They carry a challenge nonce bound to the source address,
+///   so nobody can block somebody else's address by spoofing it. There is no limit over all
+///   sources for passwords: anyone could use it up and keep every new device out.
+/// - Wrong 2FA codes also count over all sources. With a password as well, only somebody who
+///   knows the password gets that far; on a relay with 2FA alone anyone can use it up, which
+///   delays NEW logins (devices with an access key are not affected).
+/// - Unknown access keys are counted where they could be computed from a guessed password (see
+///   `auth::key_signing_secret`). They carry no nonce, so registrations that proved possession
+///   of their key (which also proves the source address) are counted apart from the others.
+#[derive(Debug, Default)]
+pub(crate) struct AuthThrottle {
+	logins: Strikes,
+	keys_proven: Strikes,
+	keys_unproven: Strikes,
+	codes: Option<(u32, Instant)>,
+	hasher: ahash::RandomState,
+}
+
+impl AuthThrottle {
+	/// Must a login from `ip` be refused right now, right or wrong?
+	pub(crate) fn blocked(&self, ip: IpAddr, now: Instant) -> bool {
+		self.codes.is_some_and(|(n, at)| {
+			n >= CODE_FAILS_TOTAL && now.saturating_duration_since(at) < AUTH_FAIL_WINDOW
+		}) || self.logins.blocked(ip, LOGIN_FAILS, now)
+	}
+
+	/// Count a wrong login. `wrong_code`: see [`crate::auth::AuthCheck::Bad`].
+	pub(crate) fn failed(&mut self, ip: IpAddr, guess: impl Hash, wrong_code: bool, now: Instant) {
+		let guess = self.hasher.hash_one(guess);
+		if self.logins.add(ip, LOGIN_FAILS, guess, now) && wrong_code {
+			// This window runs from its first failure, so a trickle cannot extend it forever.
+			let (n, at) = self.codes.get_or_insert((0, now));
+			if now.saturating_duration_since(*at) >= AUTH_FAIL_WINDOW {
+				(*n, *at) = (0, now);
+			}
+			*n += 1;
+		}
+	}
+
+	fn keys(&mut self, proven: bool) -> &mut Strikes {
+		if proven {
+			&mut self.keys_proven
+		} else {
+			&mut self.keys_unproven
+		}
+	}
+
+	/// Must access keys from `ip` be left unchecked right now?
+	pub(crate) fn keys_blocked(&mut self, ip: IpAddr, proven: bool, now: Instant) -> bool {
+		self.keys(proven).blocked(ip, KEY_FAILS, now)
+	}
+
+	/// Count an unknown access key.
+	pub(crate) fn key_failed(&mut self, ip: IpAddr, proven: bool, guess: impl Hash, now: Instant) {
+		let guess = self.hasher.hash_one(guess);
+		self.keys(proven).add(ip, KEY_FAILS, guess, now);
+	}
+
+	/// Forget sources whose window is over.
+	pub(crate) fn gc(&mut self, now: Instant) {
+		self.logins.gc(now);
+		self.keys_proven.gc(now);
+		self.keys_unproven.gc(now);
+	}
+}
+
 /// Parse a transfer-RATE string into **bytes per second**. Bit units (`bit`/`kbit`/
 /// `mbit`/`gbit`, `bps`/`kbps`/`mbps`/`gbps`, or bare `k`/`m`/`g`) follow the networking
 /// convention; byte units (`b`/`kb`/`mb`/`gb`, `byte`/`kbyte`/…) are bytes. e.g.
@@ -208,6 +366,108 @@ mod tests {
 		assert_eq!(parse_size("1gib"), Some(1_073_741_824));
 		assert_eq!(parse_size("1024"), Some(1024)); // bare = bytes
 		assert_eq!(parse_size("nope"), None);
+	}
+
+	fn v4(a: u8) -> IpAddr {
+		IpAddr::from([198, 51, 100, a])
+	}
+	fn v6(site: u16, net: u16, host: u16) -> IpAddr {
+		IpAddr::from([0x2001, 0xdb8, site, net, 0, 0, 0, host])
+	}
+
+	#[test]
+	fn login_failures_block_one_source_and_expire() {
+		let t0 = Instant::now();
+		let mut t = AuthThrottle::default();
+		for i in 0..LOGIN_FAILS {
+			assert!(!t.blocked(v4(1), t0));
+			t.failed(v4(1), i, false, t0);
+		}
+		assert!(t.blocked(v4(1), t0));
+		// An IPv4-mapped address is the IPv4 one.
+		assert!(t.blocked("::ffff:198.51.100.1".parse().unwrap(), t0));
+		assert!(!t.blocked(v4(2), t0), "another source is not affected");
+		assert!(!t.blocked(v4(1), t0 + AUTH_FAIL_WINDOW));
+		// The count starts over after the window.
+		t.failed(v4(1), 99, false, t0 + AUTH_FAIL_WINDOW);
+		assert!(!t.blocked(v4(1), t0 + AUTH_FAIL_WINDOW));
+		t.gc(t0 + AUTH_FAIL_WINDOW * 2);
+		assert!(t.logins.0.is_empty());
+	}
+
+	#[test]
+	fn a_repeated_guess_counts_once() {
+		let t0 = Instant::now();
+		let mut t = AuthThrottle::default();
+		for _ in 0..1000 {
+			t.key_failed(v4(1), true, "same", t0);
+			t.failed(v4(1), "same", true, t0);
+		}
+		assert!(!t.keys_blocked(v4(1), true, t0));
+		assert!(!t.blocked(v4(1), t0));
+		assert_eq!(t.codes.unwrap().0, 1);
+	}
+
+	#[test]
+	fn ipv6_counts_per_64_and_per_48() {
+		let t0 = Instant::now();
+		let mut t = AuthThrottle::default();
+		for i in 0..LOGIN_FAILS {
+			t.failed(v6(1, 0, i as u16), i, false, t0);
+		}
+		assert!(t.blocked(v6(1, 0, 99), t0));
+		assert!(
+			!t.blocked(v6(1, 1, 1), t0),
+			"a neighbour /64 is not affected"
+		);
+		for i in 0..LOGIN_FAILS * WIDE_FACTOR {
+			t.failed(v6(2, i as u16, 1), i, false, t0);
+		}
+		assert!(t.blocked(v6(2, 999, 1), t0), "the /48 is used up");
+		assert!(!t.blocked(v6(3, 0, 1), t0));
+	}
+
+	#[test]
+	fn only_wrong_codes_count_over_all_sources() {
+		let t0 = Instant::now();
+		let mut t = AuthThrottle::default();
+		for a in 0..200 {
+			for i in 0..LOGIN_FAILS {
+				t.failed(v4(a), i, false, t0);
+			}
+		}
+		assert!(!t.blocked(v4(250), t0), "passwords have no total");
+		for a in 0..CODE_FAILS_TOTAL {
+			assert!(!t.blocked(v4(250), t0));
+			t.failed(IpAddr::from([10, 0, 0, a as u8]), a, true, t0);
+		}
+		assert!(t.blocked(v4(250), t0));
+		assert!(!t.blocked(v4(250), t0 + AUTH_FAIL_WINDOW));
+	}
+
+	#[test]
+	fn keys_are_counted_apart_by_proof_and_from_logins() {
+		let t0 = Instant::now();
+		let mut t = AuthThrottle::default();
+		for i in 0..KEY_FAILS {
+			assert!(!t.keys_blocked(v4(1), false, t0));
+			t.key_failed(v4(1), false, i, t0);
+		}
+		assert!(t.keys_blocked(v4(1), false, t0));
+		assert!(!t.keys_blocked(v4(1), true, t0));
+		assert!(!t.blocked(v4(1), t0));
+	}
+
+	#[test]
+	fn the_source_table_is_bounded() {
+		let t0 = Instant::now();
+		let mut t = AuthThrottle::default();
+		for i in 0..MAX_SOURCES as u32 {
+			t.key_failed(IpAddr::from(i.to_be_bytes()), false, 0, t0);
+		}
+		assert!(t.keys_blocked(v4(1), false, t0), "unknown source");
+		assert!(!t.keys_blocked(IpAddr::from([0, 0, 0, 1]), false, t0));
+		assert!(!t.keys_blocked(v4(1), true, t0));
 	}
 
 	#[test]

@@ -50,13 +50,13 @@ struct Args {
 	/// Require a PASSWORD to register on this relay (v4 auth). Clients are prompted for it
 	/// in Settings → Network. The raw password never travels the wire (nonce-bound SHA-256
 	/// proof). Default: no password (open relay).
-	#[arg(long, env = "PULSAR_RELAY_AUTH_PASSWORD")]
+	#[arg(long, env = "PULSAR_RELAY_AUTH_PASSWORD", hide_env_values = true)]
 	auth_password: Option<String>,
 
 	/// Require a TOTP / 2FA code to register, given as the shared secret in base32 (the same
 	/// string an authenticator app is seeded with). Combine with `--auth-password` for MFA.
 	/// Default: no 2FA.
-	#[arg(long, env = "PULSAR_RELAY_AUTH_TOTP")]
+	#[arg(long, env = "PULSAR_RELAY_AUTH_TOTP", hide_env_values = true)]
 	auth_totp: Option<String>,
 
 	/// Advertise and enforce end-to-end encryption: the relay tells clients E2E is required
@@ -81,9 +81,16 @@ struct Args {
 	/// Secret that keys device-ID derivation. A device's 9-digit ID is computed from its
 	/// public key, so it stays the same across restarts and upgrades with nothing stored.
 	/// Set one on a public relay (any long random string) and keep it: without it IDs are
-	/// still stable, but anyone can compute them. Changing it renumbers every device once.
+	/// still stable, but anyone can compute them. It also protects the access keys of a relay
+	/// with a password. Changing it renumbers every device and asks for the relay login once.
 	#[arg(long, env = "PULSAR_RELAY_ID_SECRET", hide_env_values = true)]
 	id_secret: Option<String>,
+
+	/// Devices that may be registered from one source address at once (IPv6: one /64);
+	/// 0 = unlimited. Raise it when a proxy in front of the relay makes every client appear
+	/// under one address.
+	#[arg(long, env = "PULSAR_RELAY_MAX_DEVICES_PER_IP", default_value_t = pulsar_relay::DEFAULT_MAX_DEVICES_PER_SOURCE)]
+	max_devices_per_ip: usize,
 
 	/// Refuse devices that don't prove possession of their key at registration (clients
 	/// from before the proof get an "update required" error). Default: off — they are let
@@ -188,12 +195,17 @@ async fn main() -> anyhow::Result<()> {
 		.await?
 		.with_limits(limits)
 		.with_auth(auth)
-		.with_require_pop(args.require_pop);
+		.with_require_pop(args.require_pop)
+		.with_max_devices_per_source(args.max_devices_per_ip);
 	match args.id_secret.as_deref().filter(|s| !s.is_empty()) {
 		Some(secret) => relay = relay.with_id_secret(secret.as_bytes()),
 		None => tracing::warn!(
 			"no --id-secret: device IDs are stable but computable by anyone; set PULSAR_RELAY_ID_SECRET on a public relay"
 		),
+	}
+	if auth_summary.0 && !auth_summary.1 && args.id_secret.as_deref().unwrap_or_default().is_empty()
+	{
+		tracing::warn!("password without --id-secret or 2FA: use a long random password, or set PULSAR_RELAY_ID_SECRET as well (this gives every device a new ID once)");
 	}
 	tracing::info!(
 		%addr, ?limits,

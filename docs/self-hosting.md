@@ -36,6 +36,13 @@ The raw password never travels the plaintext UDP control wire — the relay issu
 per-attempt challenge nonce and the client returns `SHA-256(nonce || password)`. TOTP is
 RFC 6238 (HMAC-SHA1, 6 digits, 30 s).
 
+Use a **long random password**, and add 2FA or set `--id-secret` / `PULSAR_RELAY_ID_SECRET` (a
+long random string, keep it) next to it. Setting the secret on a running relay gives every device
+a new ID once and asks for the login once more. After 5 wrong logins an address has to wait 5
+minutes; devices that already logged in are not affected. After you change the password, restart
+Pulsar on the devices that were online: older versions keep sending the old password, which blocks
+their address.
+
 **Enrolling 2FA** prints a scannable QR plus a manual-entry code for when a QR can't be
 scanned:
 
@@ -47,6 +54,13 @@ pulsar-relay --generate-totp --auth-totp <secret>   # re-show an existing enroll
 Pulsar sessions are **always** end-to-end encrypted (the relay forwards only sealed blobs
 and knows just which id talks to which), so `--require-e2e` states and enforces that
 policy rather than adding a cipher.
+
+### Limits per address
+
+One source address may have 1024 devices online. If a proxy in front of the relay makes all
+clients appear under one address, raise this with `--max-devices-per-ip` (0 = unlimited). The limit
+on wrong logins then counts for all of them together, so on a relay with a password let it see the
+real addresses (host networking, or no proxy).
 
 ### Docker
 

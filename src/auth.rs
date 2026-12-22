@@ -51,6 +51,11 @@ impl RelayAuth {
 	pub fn needs_credential(&self) -> bool {
 		self.password.is_some() || self.totp_secret.is_some()
 	}
+
+	/// True when the password is the only factor, so nothing in the policy is random.
+	pub(crate) fn is_password_only(&self) -> bool {
+		self.password.is_some() && self.totp_secret.is_none()
+	}
 }
 
 /// The verdict of checking a registration's auth against the policy.
@@ -65,8 +70,9 @@ pub enum AuthCheck {
 	/// The client sent no proof (or one bound to a stale/forged nonce) → send a fresh
 	/// challenge. Carries the factors required so the client knows what to prompt for.
 	Challenge { password: bool, totp: bool },
-	/// A proof was sent but a factor was wrong → reject with `BadAuth`.
-	Bad,
+	/// A proof was sent but a factor was wrong → reject with `BadAuth`. `wrong_code`: every
+	/// other factor was right and a wrong 2FA code was sent.
+	Bad { wrong_code: bool },
 }
 
 /// Deterministic per-attempt challenge nonce, stateless: bound to the source IP and a
@@ -147,9 +153,11 @@ pub(crate) fn pop_verify(
 /// Check a registration's `auth` proof against the policy.
 ///
 /// `pubkey` is the registering device's X25519 public key — access keys are bound to it,
-/// so a key that leaks is useless on any other device.
+/// so a key that leaks is useless on any other device. `key_secret`: see
+/// [`key_signing_secret`].
 pub fn check(
 	auth: &RelayAuth,
+	key_secret: Option<&[u8; 32]>,
 	proof: Option<&pulsar_proto::AuthProof>,
 	server_secret: &[u8; 32],
 	ip: std::net::IpAddr,
@@ -174,15 +182,16 @@ pub fn check(
 	// through to the normal challenge instead of hard-failing, so the user simply gets
 	// asked for their password/2FA again.
 	if let Some(key) = proof.key.as_deref() {
-		if key_is_valid(auth, key, pubkey) {
+		if key_is_valid(auth, key_secret, key, pubkey) {
 			return AuthCheck::KeyOk;
 		}
-		if proof.password.is_none() && proof.totp.is_none() {
-			return AuthCheck::Challenge {
-				password: need_pw,
-				totp: need_totp,
-			};
-		}
+	}
+	// Nothing else to check: ask for the factors.
+	if proof.password.is_none() && proof.totp.is_none() {
+		return AuthCheck::Challenge {
+			password: need_pw,
+			totp: need_totp,
+		};
 	}
 	// A proof bound to a nonce we didn't issue (or that has expired) is re-challenged with
 	// a fresh nonce rather than rejected outright — the usual cause is an expired window,
@@ -197,13 +206,17 @@ pub fn check(
 		let expected = pulsar_proto::password_proof(&proof.nonce, pw);
 		match proof.password {
 			Some(got) if ct_eq_bytes(&got, &expected) => {}
-			_ => return AuthCheck::Bad,
+			_ => return AuthCheck::Bad { wrong_code: false },
 		}
 	}
 	if let Some(secret) = &auth.totp_secret {
 		match proof.totp.as_deref() {
 			Some(code) if totp_valid(secret, code, unix_time) => {}
-			_ => return AuthCheck::Bad,
+			code => {
+				return AuthCheck::Bad {
+					wrong_code: code.is_some(),
+				}
+			}
 		}
 	}
 	AuthCheck::Ok
@@ -410,19 +423,44 @@ const KEY_TTL_SECS: u64 = 365 * 24 * 60 * 60;
 /// the TOTP secret rotates this derivation — instantly invalidating every key the relay
 /// ever handed out. That is exactly the "works forever, until the operator changes it"
 /// contract, with no key database to store, replicate or revoke.
-fn key_signing_secret(auth: &RelayAuth) -> [u8; 32] {
+///
+/// `key_secret` ([`key_secret_from`]) makes the signature independent of how strong the
+/// password is. Without it, a password-only relay signs from the password alone, and the caller
+/// has to count unknown keys like password guesses. A relay that gets a secret stops accepting
+/// the keys it issued before.
+fn key_signing_secret(auth: &RelayAuth, key_secret: Option<&[u8; 32]>) -> [u8; 32] {
 	let mut h = Sha256::new();
-	h.update(b"pulsar-relay-access-key-v1");
+	match key_secret {
+		Some(s) => {
+			h.update(b"pulsar-relay-access-key-v2");
+			h.update(s);
+		}
+		None => h.update(b"pulsar-relay-access-key-v1"),
+	}
 	h.update(auth.password.as_deref().unwrap_or("").as_bytes());
 	h.update(auth.totp_secret.as_deref().unwrap_or(&[]));
+	h.finalize().into()
+}
+
+/// The `key_secret` for an operator secret (`--id-secret`), apart from the ID key that is made
+/// from the same secret.
+pub(crate) fn key_secret_from(operator_secret: &[u8]) -> [u8; 32] {
+	let mut h = Sha256::new();
+	h.update(b"pulsar-relay-key-secret-v1");
+	h.update(operator_secret);
 	h.finalize().into()
 }
 
 /// Mint an access key for `pubkey`: `hex(issued_at_be(8) || mac(16))`, where the MAC
 /// covers the issue time AND the device's public key — so the key only ever authenticates
 /// the device it was issued to.
-pub fn issue_key(auth: &RelayAuth, pubkey: &[u8; 32], unix_time: u64) -> String {
-	let secret = key_signing_secret(auth);
+pub fn issue_key(
+	auth: &RelayAuth,
+	key_secret: Option<&[u8; 32]>,
+	pubkey: &[u8; 32],
+	unix_time: u64,
+) -> String {
+	let secret = key_signing_secret(auth, key_secret);
 	let mac = key_mac(&secret, pubkey, unix_time);
 	let mut out = String::with_capacity(48);
 	for b in unix_time.to_be_bytes() {
@@ -436,7 +474,12 @@ pub fn issue_key(auth: &RelayAuth, pubkey: &[u8; 32], unix_time: u64) -> String 
 
 /// Is `key` one this relay issued to `pubkey`, under the CURRENT credentials, and still
 /// inside [`KEY_TTL_SECS`]? Constant-time MAC compare.
-pub fn key_is_valid(auth: &RelayAuth, key: &str, pubkey: &[u8; 32]) -> bool {
+pub fn key_is_valid(
+	auth: &RelayAuth,
+	key_secret: Option<&[u8; 32]>,
+	key: &str,
+	pubkey: &[u8; 32],
+) -> bool {
 	let key = key.trim();
 	if key.len() != 48 {
 		return false;
@@ -454,7 +497,7 @@ pub fn key_is_valid(auth: &RelayAuth, key: &str, pubkey: &[u8; 32]) -> bool {
 	{
 		return false;
 	}
-	let secret = key_signing_secret(auth);
+	let secret = key_signing_secret(auth, key_secret);
 	let expected = key_mac(&secret, pubkey, issued_at);
 	ct_eq_bytes(&raw[8..], &expected)
 }
@@ -535,7 +578,7 @@ mod tests {
 		};
 		let t = unix_now();
 		// Mint the key the relay would hand back after a successful password auth.
-		let key = issue_key(&auth, &PK, t);
+		let key = issue_key(&auth, None, &PK, t);
 		let proof = AuthProof {
 			nonce: [0u8; 16],
 			password: None,
@@ -544,7 +587,7 @@ mod tests {
 		};
 		// The key alone registers the device — no challenge, and no NEW key is minted.
 		assert_eq!(
-			check(&auth, Some(&proof), &secret, ip(), t, &PK),
+			check(&auth, None, Some(&proof), &secret, ip(), t, &PK),
 			AuthCheck::KeyOk
 		);
 
@@ -552,7 +595,7 @@ mod tests {
 		// (carrying no interactive factor) simply gets re-challenged.
 		let other = [0x22u8; 32];
 		assert_eq!(
-			check(&auth, Some(&proof), &secret, ip(), t, &other),
+			check(&auth, None, Some(&proof), &secret, ip(), t, &other),
 			AuthCheck::Challenge {
 				password: true,
 				totp: false
@@ -564,9 +607,9 @@ mod tests {
 			password: Some("new-pw".into()),
 			..Default::default()
 		};
-		assert!(!key_is_valid(&rotated, &key, &PK));
+		assert!(!key_is_valid(&rotated, None, &key, &PK));
 		assert_eq!(
-			check(&rotated, Some(&proof), &secret, ip(), t, &PK),
+			check(&rotated, None, Some(&proof), &secret, ip(), t, &PK),
 			AuthCheck::Challenge {
 				password: true,
 				totp: false
@@ -580,25 +623,25 @@ mod tests {
 			password: Some("pw".into()),
 			..Default::default()
 		};
-		assert!(!key_is_valid(&auth, "", &PK));
-		assert!(!key_is_valid(&auth, "not-hex-at-all", &PK));
-		let good = issue_key(&auth, &PK, unix_now());
-		assert!(key_is_valid(&auth, &good, &PK));
+		assert!(!key_is_valid(&auth, None, "", &PK));
+		assert!(!key_is_valid(&auth, None, "not-hex-at-all", &PK));
+		let good = issue_key(&auth, None, &PK, unix_now());
+		assert!(key_is_valid(&auth, None, &good, &PK));
 		// Flip the last nibble of the MAC.
 		let mut bad = good.clone();
 		let last = bad.pop().unwrap();
 		bad.push(if last == '0' { '1' } else { '0' });
-		assert!(!key_is_valid(&auth, &bad, &PK));
+		assert!(!key_is_valid(&auth, None, &bad, &PK));
 		// A key dated far in the past is expired.
-		let old = issue_key(&auth, &PK, unix_now() - (KEY_TTL_SECS + 60));
-		assert!(!key_is_valid(&auth, &old, &PK));
+		let old = issue_key(&auth, None, &PK, unix_now() - (KEY_TTL_SECS + 60));
+		assert!(!key_is_valid(&auth, None, &old, &PK));
 	}
 
 	#[test]
 	fn open_relay_allows_without_proof() {
 		let auth = RelayAuth::default();
 		assert_eq!(
-			check(&auth, None, &[0u8; 32], ip(), 1000, &PK),
+			check(&auth, None, None, &[0u8; 32], ip(), 1000, &PK),
 			AuthCheck::Ok
 		);
 		assert!(!auth.needs_credential());
@@ -614,7 +657,7 @@ mod tests {
 		let t = 1_700_000_000;
 		// No proof → challenge for password only.
 		assert_eq!(
-			check(&auth, None, &secret, ip(), t, &PK),
+			check(&auth, None, None, &secret, ip(), t, &PK),
 			AuthCheck::Challenge {
 				password: true,
 				totp: false
@@ -629,7 +672,7 @@ mod tests {
 			key: None,
 		};
 		assert_eq!(
-			check(&auth, Some(&good), &secret, ip(), t, &PK),
+			check(&auth, None, Some(&good), &secret, ip(), t, &PK),
 			AuthCheck::Ok
 		);
 		// Wrong password → Bad.
@@ -640,8 +683,8 @@ mod tests {
 			key: None,
 		};
 		assert_eq!(
-			check(&auth, Some(&bad), &secret, ip(), t, &PK),
-			AuthCheck::Bad
+			check(&auth, None, Some(&bad), &secret, ip(), t, &PK),
+			AuthCheck::Bad { wrong_code: false }
 		);
 	}
 
@@ -661,7 +704,7 @@ mod tests {
 			key: None,
 		};
 		assert_eq!(
-			check(&auth, Some(&proof), &secret, ip(), t, &PK),
+			check(&auth, None, Some(&proof), &secret, ip(), t, &PK),
 			AuthCheck::Challenge {
 				password: true,
 				totp: false
@@ -756,17 +799,73 @@ mod tests {
 			..Default::default()
 		};
 		assert_eq!(
-			hex(&key_signing_secret(&auth)),
+			hex(&key_signing_secret(&auth, None)),
 			"f0f96c83c3be6318acb25c9c054ecacf180a1157974c3b7cae508fc98ec9a316"
 		);
 		assert_eq!(
-			issue_key(&auth, &PK, 1_700_000_000),
+			issue_key(&auth, None, &PK, 1_700_000_000),
 			"000000006553f10000603baf861ac1079a47f2ea3a244a99"
 		);
 		assert_eq!(
-			issue_key(&RelayAuth::default(), &PK, 1_700_000_000),
+			issue_key(&RelayAuth::default(), None, &PK, 1_700_000_000),
 			"000000006553f1009879a8aead9faa258ab18d0dafbda2aa"
 		);
+	}
+
+	/// Known-answer for relays with an operator secret (computed with Python hashlib/hmac).
+	#[test]
+	fn access_key_with_operator_secret() {
+		let auth = RelayAuth {
+			password: Some("pw".into()),
+			..Default::default()
+		};
+		let secret = key_secret_from(b"operator");
+		assert_eq!(
+			issue_key(&auth, Some(&secret), &PK, 1_700_000_000),
+			"000000006553f100135ee24cd330c6c2eb8a10843f02aa36"
+		);
+		let key = issue_key(&auth, Some(&secret), &PK, unix_now());
+		assert!(key_is_valid(&auth, Some(&secret), &key, &PK));
+		// The password alone does not make a valid key, and neither does another secret.
+		assert!(!key_is_valid(&auth, None, &key, &PK));
+		assert!(!key_is_valid(
+			&auth,
+			Some(&secret),
+			&issue_key(&auth, None, &PK, unix_now()),
+			&PK
+		));
+		assert!(!key_is_valid(
+			&auth,
+			Some(&key_secret_from(b"x")),
+			&key,
+			&PK
+		));
+	}
+
+	/// Only a wrong code after a right password is reported as `wrong_code`.
+	#[test]
+	fn wrong_code_is_told_apart_from_a_wrong_password() {
+		let secret = [3u8; 32];
+		let t = 1_700_000_000;
+		let nonce = challenge_nonce(&secret, ip(), t);
+		let auth = RelayAuth {
+			password: Some("pw".into()),
+			totp_secret: Some(b"12345678901234567890".to_vec()),
+			..Default::default()
+		};
+		let run = |pw: &str, code: Option<&str>| {
+			let proof = AuthProof {
+				nonce,
+				password: Some(pulsar_proto::password_proof(&nonce, pw)),
+				totp: code.map(Into::into),
+				key: None,
+			};
+			check(&auth, None, Some(&proof), &secret, ip(), t, &PK)
+		};
+		let bad = |wrong_code| AuthCheck::Bad { wrong_code };
+		assert_eq!(run("no", Some("000000")), bad(false));
+		assert_eq!(run("pw", Some("000000")), bad(true));
+		assert_eq!(run("pw", None), bad(false));
 	}
 
 	#[test]
@@ -842,7 +941,7 @@ mod tests {
 		};
 		let t = 1_700_000_000;
 		assert_eq!(
-			check(&auth, None, &secret, ip(), t, &PK),
+			check(&auth, None, None, &secret, ip(), t, &PK),
 			AuthCheck::Challenge {
 				password: true,
 				totp: true
@@ -857,8 +956,8 @@ mod tests {
 			key: None,
 		};
 		assert_eq!(
-			check(&auth, Some(&no_totp), &secret, ip(), t, &PK),
-			AuthCheck::Bad
+			check(&auth, None, Some(&no_totp), &secret, ip(), t, &PK),
+			AuthCheck::Bad { wrong_code: false }
 		);
 		// Right password + right TOTP → Ok.
 		let code = hotp(&totp_secret, t / TOTP_STEP, 6);
@@ -869,7 +968,7 @@ mod tests {
 			key: None,
 		};
 		assert_eq!(
-			check(&auth, Some(&both), &secret, ip(), t, &PK),
+			check(&auth, None, Some(&both), &secret, ip(), t, &PK),
 			AuthCheck::Ok
 		);
 	}

@@ -14,3 +14,5 @@ services:
       PULSAR_RELAY_SESSION_DATA: 20gb
       # Keys device-ID derivation (IDs survive redeploys). Set in Coolify; never commit it.
       PULSAR_RELAY_ID_SECRET: ${PULSAR_RELAY_ID_SECRET:-}
+      # Devices per source address; 0 = unlimited (when clients do not arrive with their own address).
+      PULSAR_RELAY_MAX_DEVICES_PER_IP: ${PULSAR_RELAY_MAX_DEVICES_PER_IP:-1024}
