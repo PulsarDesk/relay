@@ -467,3 +467,254 @@ async fn stats_endpoint_counts_relayed_bytes() {
 	assert!(ok.contains("\"relayed_sessions\":"), "{ok}");
 	assert!(get("/other").await.starts_with("HTTP/1.1 404"));
 }
+
+/// One datagram whose string length field lies must not take the relay down.
+#[tokio::test]
+async fn a_lying_string_length_does_not_kill_the_relay() {
+	let relay = start_relay().await;
+	let attacker = client().await;
+	let mut evil = encode(&ClientMsg::Register {
+		version: PROTOCOL_VERSION,
+		pubkey: [9u8; 32],
+		name: Some(String::new()),
+		auth: None,
+	});
+	// The tail is: name length (8 bytes), auth tag (1 byte).
+	let at = evil.len() - 9;
+	evil[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+	attacker.send_to(&evil, relay).await.unwrap();
+
+	let a = client().await;
+	register(&a, relay, "still-alive").await;
+}
+
+// ---- relay credentials ----
+
+const PK: [u8; 32] = [7; 32];
+
+async fn auth_relay(auth: pulsar_relay::RelayAuth, id_secret: Option<&str>) -> SocketAddr {
+	let mut r = Relay::bind("127.0.0.1:0".parse().unwrap())
+		.await
+		.unwrap()
+		.with_auth(auth);
+	if let Some(s) = id_secret {
+		r = r.with_id_secret(s.as_bytes());
+	}
+	let addr = r.local_addr().unwrap();
+	tokio::spawn(r.run());
+	addr
+}
+
+fn policy(password: Option<&str>, totp: Option<&[u8]>) -> pulsar_relay::RelayAuth {
+	pulsar_relay::RelayAuth {
+		password: password.map(Into::into),
+		totp_secret: totp.map(Into::into),
+		require_e2e: false,
+	}
+}
+
+/// A client at 127.0.0.`last`. Only Linux has more than 127.0.0.1 without any setup.
+async fn source(last: u8) -> UdpSocket {
+	UdpSocket::bind((std::net::Ipv4Addr::new(127, 0, 0, last), 0))
+		.await
+		.unwrap()
+}
+
+async fn login(
+	s: &UdpSocket,
+	relay: SocketAddr,
+	auth: Option<pulsar_proto::AuthProof>,
+) -> RelayMsg {
+	let msg = ClientMsg::Register {
+		version: PROTOCOL_VERSION,
+		pubkey: PK,
+		name: None,
+		auth,
+	};
+	send(s, relay, &msg).await;
+	recv(s).await
+}
+
+async fn nonce(s: &UdpSocket, relay: SocketAddr) -> [u8; 16] {
+	match login(s, relay, None).await {
+		RelayMsg::AuthRequired { nonce, .. } => nonce,
+		other => panic!("expected AuthRequired, got {other:?}"),
+	}
+}
+
+fn typed(
+	nonce: [u8; 16],
+	password: Option<&str>,
+	code: Option<&str>,
+) -> Option<pulsar_proto::AuthProof> {
+	Some(pulsar_proto::AuthProof {
+		nonce,
+		password: password.map(|p| pulsar_proto::password_proof(&nonce, p)),
+		totp: code.map(Into::into),
+		key: None,
+	})
+}
+
+fn stored(key: String) -> Option<pulsar_proto::AuthProof> {
+	Some(pulsar_proto::AuthProof {
+		nonce: [0; 16],
+		password: None,
+		totp: None,
+		key: Some(key),
+	})
+}
+
+/// The message of a refused login.
+fn refused(m: RelayMsg) -> String {
+	match m {
+		RelayMsg::Error {
+			code: ErrCode::BadAuth,
+			message,
+		} => message,
+		other => panic!("expected BadAuth, got {other:?}"),
+	}
+}
+
+fn issued(m: RelayMsg) -> String {
+	match m {
+		RelayMsg::Registered {
+			auth_key: Some(key),
+			..
+		} => key,
+		other => panic!("expected Registered with a key, got {other:?}"),
+	}
+}
+
+/// The access key of a relay without an operator secret, as computed from a password.
+fn key_for(password: &str) -> String {
+	use hmac::{Hmac, KeyInit, Mac};
+	use sha2::{Digest, Sha256};
+	let mut h = Sha256::new();
+	h.update(b"pulsar-relay-access-key-v1");
+	h.update(password.as_bytes());
+	let secret: [u8; 32] = h.finalize().into();
+	let t = std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.unwrap()
+		.as_secs();
+	let mut m = <Hmac<Sha256> as KeyInit>::new_from_slice(&secret).unwrap();
+	m.update(&PK);
+	m.update(&t.to_be_bytes());
+	let mac = m.finalize().into_bytes();
+	t.to_be_bytes()
+		.iter()
+		.chain(mac[..16].iter())
+		.map(|b| format!("{b:02x}"))
+		.collect()
+}
+
+const BLOCKED: &str = "too many attempts, try again later";
+
+#[tokio::test]
+async fn failed_logins_block_the_source_with_one_answer() {
+	let relay = auth_relay(policy(Some("right"), None), None).await;
+	let s = source(1).await;
+	let n = nonce(&s, relay).await;
+	let key = issued(login(&s, relay, typed(n, Some("right"), None)).await);
+	for i in 0..5 {
+		let m = refused(login(&s, relay, typed(n, Some(&format!("x{i}")), None)).await);
+		assert_ne!(m, BLOCKED);
+	}
+	for pw in ["right", "x9"] {
+		let m = refused(login(&s, relay, typed(n, Some(pw), None)).await);
+		assert_eq!(m, BLOCKED);
+	}
+	// A device that logged in before is not affected.
+	assert!(matches!(
+		login(&s, relay, stored(key)).await,
+		RelayMsg::Registered { .. }
+	));
+}
+
+#[tokio::test]
+async fn unknown_keys_are_limited_on_a_password_only_relay() {
+	let relay = auth_relay(policy(Some("right"), None), None).await;
+	let s = source(1).await;
+	// The same old key again and again is one guess.
+	let old = key_for("before");
+	for _ in 0..50 {
+		let m = login(&s, relay, stored(old.clone())).await;
+		assert!(matches!(m, RelayMsg::AuthRequired { .. }));
+	}
+	assert!(matches!(
+		login(&s, relay, stored(key_for("right"))).await,
+		RelayMsg::Registered { .. }
+	));
+	for i in 0..10 {
+		login(&s, relay, stored(key_for(&format!("x{i}")))).await;
+	}
+	// Not checked any more: a right key gets the same answer as a wrong one.
+	for pw in ["right", "x99"] {
+		let m = login(&s, relay, stored(key_for(pw))).await;
+		assert!(matches!(m, RelayMsg::AuthRequired { .. }), "{m:?}");
+	}
+	// The password still works, also next to an old key.
+	let n = nonce(&s, relay).await;
+	let mut proof = typed(n, Some("right"), None).unwrap();
+	proof.key = Some(old);
+	issued(login(&s, relay, Some(proof)).await);
+}
+
+#[tokio::test]
+async fn an_operator_secret_makes_keys_independent_of_the_password() {
+	let auth = || policy(Some("right"), None);
+	let relay = auth_relay(auth(), Some("operator")).await;
+	let s = source(1).await;
+	let m = login(&s, relay, stored(key_for("right"))).await;
+	assert!(matches!(m, RelayMsg::AuthRequired { .. }), "{m:?}");
+	let n = nonce(&s, relay).await;
+	let key = issued(login(&s, relay, typed(n, Some("right"), None)).await);
+	// The key survives a restart with the same secret, not one with another secret.
+	for (secret, valid) in [("operator", true), ("changed", false)] {
+		let relay = auth_relay(auth(), Some(secret)).await;
+		let m = login(&s, relay, stored(key.clone())).await;
+		assert_eq!(matches!(m, RelayMsg::Registered { .. }), valid, "{m:?}");
+	}
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn wrong_passwords_from_many_sources_do_not_block_others() {
+	let secret: &[u8] = b"12345678901234567890";
+	for auth in [
+		policy(Some("right"), None),
+		policy(Some("right"), Some(secret)),
+	] {
+		let relay = auth_relay(auth, None).await;
+		for a in 2..42 {
+			let s = source(a).await;
+			let n = nonce(&s, relay).await;
+			for i in 0..5 {
+				let guess = typed(n, Some(&format!("x{i}")), Some("000000"));
+				refused(login(&s, relay, guess).await);
+			}
+		}
+		let s = source(200).await;
+		let n = nonce(&s, relay).await;
+		let m = refused(login(&s, relay, typed(n, Some("wrong"), None)).await);
+		assert_ne!(m, BLOCKED);
+	}
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn wrong_codes_from_many_sources_are_limited() {
+	let relay = auth_relay(policy(None, Some(b"12345678901234567890")), None).await;
+	for a in 2..22 {
+		let s = source(a).await;
+		let n = nonce(&s, relay).await;
+		for i in 0..5 {
+			// Not six digits: never right by accident.
+			refused(login(&s, relay, typed(n, None, Some(&format!("x{i}")))).await);
+		}
+	}
+	let s = source(200).await;
+	let n = nonce(&s, relay).await;
+	let m = refused(login(&s, relay, typed(n, None, Some("x"))).await);
+	assert_eq!(m, BLOCKED);
+}
